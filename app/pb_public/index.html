@@ -153,6 +153,9 @@
   }
   .badge.warn { color: var(--warn); border-color: var(--warn); }
   .badge.pass { color: var(--accent); }
+  .row-head { cursor: pointer; }
+  .row-head:hover .name { color: var(--accent); }
+  .row-head:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius); }
   .numbers { display: flex; flex-wrap: wrap; gap: .35rem .75rem; margin: .5rem 0 0; font-size: .9rem; }
   .numbers b { font-weight: 600; }
   .numbers details.info { margin: 0; }
@@ -169,6 +172,56 @@
   td.num { font-variant-numeric: tabular-nums; }
   footer { margin-top: 2rem; color: var(--muted); font-size: .8rem; }
   .error { color: var(--warn); }
+
+  /* ---- hourly chart (opens when a row is tapped) ---- */
+  .chart { margin: .6rem 0 0; }
+  .chart[hidden] { display: none; }
+  .chart-wrap { position: relative; }
+  /* drawn in real pixels and re-drawn on resize, so text never scales oddly;
+     pan-y keeps vertical scrolling while a horizontal drag moves the tooltip */
+  .chart-svg { display: block; max-width: 100%; touch-action: pan-y; }
+  .c-snow { fill: var(--accent); }
+  .c-rain { fill: var(--warn); }
+  .c-filled { opacity: .4; }
+  .c-cum { fill: none; stroke: var(--fg); stroke-width: 1.5; }
+  .c-band { fill: var(--accent); opacity: .16; stroke: none; }
+  .c-p50 { fill: none; stroke: var(--accent); stroke-width: 1; stroke-dasharray: 3 3; }
+  .c-snowlmt { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+  .c-mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+  .c-temp { fill: none; stroke: var(--warn); stroke-width: 1.5; }
+  .c-gust { fill: none; stroke: var(--muted); stroke-width: 1; }
+  .c-zero { stroke: var(--line); stroke-width: 1; }
+  .c-midnight { stroke: var(--line); stroke-width: 1; }
+  .c-daymark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 4; }
+  .c-past { fill: var(--muted); opacity: .13; }
+  .c-cursor { stroke: var(--fg); stroke-width: 1; opacity: .55; }
+  .c-cursor[hidden] { display: none; }
+  .c-axis { fill: var(--muted); font-size: 9px; text-anchor: end; }
+  .c-right, .c-note { text-anchor: start; }
+  .c-daymark-label { text-anchor: middle; }
+  .chart-tip {
+    position: absolute; top: 0; z-index: 20; pointer-events: none;
+    min-width: 12rem; padding: .4rem .55rem;
+    background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .14); font-size: .78rem; line-height: 1.35;
+  }
+  .chart-tip[hidden] { display: none; }
+  .tip-head { font-weight: 600; margin-bottom: .15rem; }
+  .tip-row { display: flex; align-items: baseline; gap: .4rem; }
+  .tip-key { color: var(--muted); min-width: 4.2rem; }
+  .tip-val { font-variant-numeric: tabular-nums; }
+  .tip-src { margin-left: auto; color: var(--muted); font-size: .68rem; }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: .2rem .7rem; margin: .35rem 0 0; font-size: .75rem; }
+  .chart-legend .key::before {
+    content: ''; display: inline-block; width: .7rem; height: .7rem;
+    margin-right: .3rem; vertical-align: middle; border-radius: 2px; background: var(--muted);
+  }
+  .k-snow::before { background: var(--accent); }
+  .k-rain::before { background: var(--warn); }
+  .k-cum::before { background: var(--fg); height: .15rem; }
+  .k-band::before { background: var(--accent); opacity: .35; }
+  .k-temp::before { background: var(--warn); height: .15rem; }
+  .k-gust::before { background: var(--muted); height: .15rem; }
 
   /* ---- inline "i" help ---- */
   details.info { position: relative; display: inline-flex; align-items: center; margin: 0; font-size: .85rem; }
@@ -231,6 +284,7 @@
     .score { font-size: 1rem; }
     .badges { display: inline-flex; }
     .numbers { margin: .4rem 0 0 2.25rem; gap: .35rem 1rem; }
+    .chart { margin-left: 2.25rem; }
     details { margin: .5rem 0 0 2.25rem; }
     details.info > summary { width: 1.05rem; height: 1.05rem; font-size: .7rem; }
     details.info > summary::after { inset: -.35rem; }
@@ -324,7 +378,8 @@
             <li><strong>next day</strong> — deterministic fresh snow over the next 24 hourly steps, cm.</li>
             <li><strong>next 2 days</strong> — deterministic fresh snow over the next 48 hourly steps, cm.</li>
             <li><strong>next 3 days</strong> — deterministic fresh snow over the next 72 hourly steps, cm.
-            Not part of the score: day 3 is the least reliable, and hours past the national model
+            Rolling window, so it reaches into the fourth calendar day. Not part of the score:
+            the third day is outside the ensemble horizon and hours past the national model
             horizon come from DWD ICON.</li>
             <li><strong>best case, 2 days</strong> — ensemble p90 of the 2-day total: only 1 in 10
             ensemble members shows more. Useful to spot where a big dump is possible even if the
@@ -375,11 +430,12 @@
     GeoSphere Austria, MeteoSwiss, Météo-France, Agenzia ItaliaMeteo and DWD; values are
     model output, interpolated by Open-Meteo, not measurements. Snow depth = water equivalent × SLR, shown per row. Snow line is the model's
     melt level, not a resort measurement. Coordinates are unverified. Drive times are not
-    estimated: the ranking has no access factor. New snow windows are next day, next 2 days and
-    next 3 days; spread is the ensemble p10–p90 over 2 days. Click any
+    estimated: the ranking has no access factor. New snow windows are cumulative from now: next day,
+    next 2 days and next 3 days (24 / 48 / 72 hourly steps); spread is the ensemble p10–p90
+    over 2 days. Click any
     <span aria-hidden="true" style="font-style:italic;font-weight:600">i</span> for details.
   </footer>
 </main>
-<script src="app.js?v=27"></script>
+<script src="app.js?v=31"></script>
 </body>
 </html>

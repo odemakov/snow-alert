@@ -54,6 +54,32 @@ function snowDepthCm(waterMm, slr) {
 }
 
 /**
+ * Hourly water equivalent -> hourly snow depth, each hour at its own temperature-derived
+ * ratio. Every window below sums these values, so a row number is exactly the sum of the
+ * bars the chart draws for the same hours. Rounded to 0.01 cm here, once, so the stored
+ * series and the windows cannot drift apart.
+ *
+ * @param {(number|null)[]} sf      mm of water per hour
+ * @param {(number|null)[]} [t2]    degC per hour; a null hour uses DEFAULTS.slr
+ * @param {number} [slrOverride]    fixed ratio for every hour (tests, manual overrides)
+ * @returns {(number|null)[]} cm per hour, null where sf is unknown
+ */
+function hourlySnowCm(sf, t2, slrOverride) {
+  const fixed = slrOverride === undefined || slrOverride === null ? null : slrOverride;
+  const out = [];
+  const values = sf || [];
+  for (let i = 0; i < values.length; i++) {
+    const mm = values[i];
+    if (mm === null || mm === undefined || isNaN(mm)) {
+      out.push(null);
+      continue;
+    }
+    out.push(round2(mm * (fixed === null ? slrForTemp(t2 ? t2[i] : null) : fixed)));
+  }
+  return out;
+}
+
+/**
  * Temperature-aware SLR, clamped so it can never turn a marginal storm into a powder day.
  * Still returned as a number, still shown in the UI as the assumption used.
  */
@@ -128,47 +154,59 @@ function rankResort(input) {
   const snowlmt = fc.params.snowlmt || [];
   const t2 = fc.params['2t'] || [];
 
+  // One ratio per hour, then sum: a cold night and a mild afternoon no longer share one
+  // resort-wide ratio, and the windows equal the sum of the chart's hourly bars.
+  const override = input.slr === undefined || input.slr === null ? null : slr;
+  const cmHourly = hourlySnowCm(sf, t2, override);
+
   const w24 = sumSteps(sf, 24);
   const w48 = sumSteps(sf, 48);
   const wFull = sumSteps(sf, sf.length);
+  const c24 = sumSteps(cmHourly, 24);
+  const c48 = sumSteps(cmHourly, 48);
+  const cFull = sumSteps(cmHourly, cmHourly.length);
   const snowlmtMean = meanSteps(snowlmt, 48);
   const t2Mean = meanSteps(t2, 24);
 
-  const effSlr = input.slr === undefined || input.slr === null ? slrForTemp(t2Mean) : slr;
+  // What the hourly ratios came to over 2 days. With nothing to weight, fall back to the
+  // ratio of the mean next-day temperature so the row still states an assumption.
+  const effSlr = w48.sum > 0
+    ? round2(c48.sum / w48.sum)
+    : (override === null ? slrForTemp(t2Mean) : override);
 
   const forecast24 = {
     label: 'next24h',
     waterMm: round1(w24.sum),
-    cm: snowDepthCm(w24.sum, effSlr),
+    cm: round1(c24.sum),
     usedSteps: w24.used,
     missingSteps: w24.missing,
   };
   const forecast48 = {
     label: 'next48h',
     waterMm: round1(w48.sum),
-    cm: snowDepthCm(w48.sum, effSlr),
+    cm: round1(c48.sum),
     usedSteps: w48.used,
     missingSteps: w48.missing,
   };
   const forecastFull = {
     label: 'fullRun',
     waterMm: round1(wFull.sum),
-    cm: snowDepthCm(wFull.sum, effSlr),
+    cm: round1(cFull.sum),
     usedSteps: wFull.used,
     missingSteps: wFull.missing,
     horizonHours: sf.length,
   };
 
-  const band = ensembleBand(input.ensemble, 48, effSlr);
+  const band = ensembleBand(input.ensemble, 48);
 
   const line = snowLineFactor(resort.baseM, snowlmtMean, cfg.snowLineMargin);
 
   const confidence = confidenceFrom(band, w48.missing, forecast24.missing);
 
   const factors = [
-    factor('snow24', 'fresh snow, next day', clamp01(w24.sum / (cfg.targets.snow24Cm / effSlr)), cfg.weights.snow24,
+    factor('snow24', 'fresh snow, next day', clamp01(c24.sum / cfg.targets.snow24Cm), cfg.weights.snow24,
       `${forecast24.cm} cm at slr ${effSlr}`),
-    factor('snow48', 'fresh snow, next 2 days', clamp01(w48.sum / (cfg.targets.snow48Cm / effSlr)), cfg.weights.snow48,
+    factor('snow48', 'fresh snow, next 2 days', clamp01(c48.sum / cfg.targets.snow48Cm), cfg.weights.snow48,
       `${forecast48.cm} cm at slr ${effSlr}`),
     factor('snowLine', 'base above snow line', line === null ? 0 : line.ratio, cfg.weights.snowLine,
       line === null ? 'no snow-line data' : `snow line ${Math.round(snowlmtMean)} m vs base ${resort.baseM} m (gap ${line.gapM} m)`),
@@ -248,13 +286,17 @@ function confidenceFrom(band, missing48, missing24) {
   };
 }
 
-/** Ensemble percentiles over the same window, converted to cm. */
-function ensembleBand(ensemble, steps, slr) {
+/**
+ * Ensemble percentiles over the same window. The adapter already converted every member
+ * to cm with its own hourly temperature (params are named `sf_cm_*` for exactly that
+ * reason), so this only sums them — multiplying by a ratio here would square it.
+ */
+function ensembleBand(ensemble, steps) {
   const empty = { available: false, p10Cm: null, p50Cm: null, p90Cm: null };
   if (!ensemble || !ensemble.params) return empty;
-  const p10 = ensemble.params.sf_p10;
-  const p50 = ensemble.params.sf_p50;
-  const p90 = ensemble.params.sf_p90;
+  const p10 = ensemble.params.sf_cm_p10;
+  const p50 = ensemble.params.sf_cm_p50;
+  const p90 = ensemble.params.sf_cm_p90;
   if (!p10 || !p50 || !p90) return empty;
   const a = sumSteps(p10, steps);
   const b = sumSteps(p50, steps);
@@ -262,9 +304,9 @@ function ensembleBand(ensemble, steps, slr) {
   if (b.missing === b.steps) return empty;
   return {
     available: true,
-    p10Cm: snowDepthCm(a.sum, slr),
-    p50Cm: snowDepthCm(b.sum, slr),
-    p90Cm: snowDepthCm(c.sum, slr),
+    p10Cm: round1(a.sum),
+    p50Cm: round1(b.sum),
+    p90Cm: round1(c.sum),
   };
 }
 
@@ -307,6 +349,7 @@ module.exports = {
   sumSteps: sumSteps,
   meanSteps: meanSteps,
   snowDepthCm: snowDepthCm,
+  hourlySnowCm: hourlySnowCm,
   slrForTemp: slrForTemp,
   snowLineFactor: snowLineFactor,
   ensembleBand: ensembleBand,

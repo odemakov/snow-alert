@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 
 const om = require('../pb_hooks/lib/openmeteo.js');
+const ranking = require('../pb_hooks/lib/ranking.js');
 const collector = require('../pb_hooks/lib/collector.js');
 
 const TIMES = ['2026-12-21T14:00', '2026-12-21T15:00', '2026-12-21T16:00'];
@@ -54,9 +55,31 @@ test('modelFor picks the national model and falls back to DWD ICON', () => {
 });
 
 test('forecast plus fallback stays at weight 1 per location (<= 10 variables x models)', () => {
+  assert.equal(Object.keys(om.VARIABLES).length, 5);
   assert.equal(Object.keys(om.VARIABLES).length * 2 <= 10, true);
-  assert.equal(om.callWeight(50, 4, 2), 50);
+  assert.equal(om.callWeight(50, 5, 2), 50);
   assert.equal(om.callWeight(50, 15, 1), 75);
+});
+
+test('the ensemble request asks for temperature too and still weighs 1 per location', () => {
+  assert.deepEqual(om.ENSEMBLE_VARIABLES, ['snowfall_water_equivalent', 'temperature_2m']);
+  assert.equal(om.callWeight(50, om.ENSEMBLE_VARIABLES.length, 1), 50);
+  let url = '';
+  const http = {
+    send(config) {
+      url = config.url;
+      return {
+        statusCode: 200,
+        json: location(pointsFromUrl(config.url)[0], {
+          snowfall_water_equivalent: [1, 1, 1],
+          temperature_2m: [-5, -5, -5],
+        }),
+      };
+    },
+  };
+  const res = om.fetchEnsemble(http, { points: [{ lat: 46, lon: 7 }], slrForTemp: ranking.slrForTemp });
+  assert.ok(url.indexOf('hourly=snowfall_water_equivalent,temperature_2m') !== -1, url);
+  assert.equal(res.weight, 1);
 });
 
 test('chunkPoints splits at the chunk size without losing points', () => {
@@ -71,6 +94,8 @@ test('parseForecast maps names to ranking params and fills national nulls from t
   const payload = location(p, {
     snowfall_water_equivalent_meteofrance_seamless: [1, 2, null],
     snowfall_water_equivalent_icon_seamless: [9, 9, 3],
+    precipitation_meteofrance_seamless: [1, 5, null],
+    precipitation_icon_seamless: [9, 9, 4],
     snowfall_height_meteofrance_seamless: [null, null, null],
     snowfall_height_icon_seamless: [1200, 1300, 1400],
     temperature_2m_meteofrance_seamless: [-2, -3, -4],
@@ -84,7 +109,11 @@ test('parseForecast maps names to ranking params and fills national nulls from t
   assert.deepEqual(series[0].params.snowlmt, [1200, 1300, 1400]);
   assert.deepEqual(series[0].params['2t'], [-2, -3, -4]);
   assert.deepEqual(series[0].params['10fg'], [5, 6, 7]);
-  assert.deepEqual(series[0].filledFromFallback, { sf: 1, snowlmt: 3, '2t': 0, '10fg': 0 });
+  assert.deepEqual(series[0].filledFromFallback, { sf: 1, rain: 1, snowlmt: 3, '2t': 0, '10fg': 0 });
+  // rain = precipitation - snowfall water equivalent, never negative
+  assert.deepEqual(series[0].params.rain, [0, 3, 1]);
+  assert.deepEqual(series[0].filledFlags.sf, [0, 0, 1]);
+  assert.deepEqual(series[0].filledFlags.snowlmt, [1, 1, 1]);
   assert.deepEqual(series[0].requested, p);
   assert.equal(series[0].timestamps[0], '2026-12-21T14:00:00Z');
 });
@@ -93,6 +122,7 @@ test('parseForecast reads unsuffixed keys when only one model was requested', ()
   const p = { lat: 47.4, lon: 10.9 };
   const payload = location(p, {
     snowfall_water_equivalent: [0.5, 0.5, 0.5],
+    precipitation: [0.5, 0.5, 0.5],
     snowfall_height: [900, 900, 900],
     temperature_2m: [-5, -5, -5],
     wind_gusts_10m: [3, 3, 3],
@@ -128,10 +158,44 @@ test('parseEnsemble uses the control run and every member column', () => {
     snowfall_water_equivalent: [1, 1, 1],
     snowfall_water_equivalent_member01: [2, 2, 2],
     snowfall_water_equivalent_member02: [3, 3, 3],
+    temperature_2m: [0, 0, 0],
+    temperature_2m_member01: [0, 0, 0],
+    temperature_2m_member02: [0, 0, 0],
   });
-  const series = om.parseEnsemble(payload, [p]);
+  const series = om.parseEnsemble(payload, [p], ranking.slrForTemp);
   assert.equal(series[0].members, 3);
-  assert.deepEqual(series[0].params.sf_p50, [2, 2, 2]);
+  // slr 1.0 at 0 C, so cm == mm here
+  assert.deepEqual(series[0].params.sf_cm_p50, [2, 2, 2]);
+  assert.equal(series[0].params.sf_p50, undefined, 'mm percentiles must not leak out');
+});
+
+test('parseEnsemble converts each member with its own temperature before the percentiles', () => {
+  const p = { lat: 46.96, lon: 11.0 };
+  const payload = {
+    latitude: p.lat,
+    longitude: p.lon,
+    hourly: {
+      time: ['2026-12-21T14:00', '2026-12-21T15:00'],
+      // control: cold, snows in hour 1; member01: warm, snows in hour 2
+      snowfall_water_equivalent: [2, 0],
+      temperature_2m: [-10, -10],
+      snowfall_water_equivalent_member01: [0, 2],
+      temperature_2m_member01: [10, 10],
+    },
+  };
+  const series = om.parseEnsemble(payload, [p], ranking.slrForTemp);
+  const params = series[0].params;
+  // control 2 mm at -10 C -> slr 1.5 -> 3 cm; member01 2 mm at +10 C -> slr 0.7 -> 1.4 cm
+  const sum = (a) => Math.round((a[0] + a[1]) * 1000) / 1000;
+  assert.equal(sum(params.sf_cm_p50), 2.2);
+  assert.equal(sum(params.sf_cm_p90), 2.84);
+  assert.ok(params.sf_cm_p10[0] + params.sf_cm_p10[1] < params.sf_cm_p50[0] + params.sf_cm_p50[1]);
+});
+
+test('parseEnsemble refuses to guess the ratio when no conversion is given', () => {
+  const p = { lat: 46.96, lon: 11.0 };
+  const payload = location(p, { snowfall_water_equivalent: [1, 1, 1], temperature_2m: [0, 0, 0] });
+  assert.throws(() => om.parseEnsemble(payload, [p]), /slrForTemp/);
 });
 
 test('fetchForecast sends one request per chunk and keeps series keyed by requested point', () => {

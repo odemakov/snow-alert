@@ -10,6 +10,11 @@
 // the 10k free daily calls. A failed run (e.g. Open-Meteo overloaded) is retried next tick.
 const MIN_INTERVAL_MINUTES = 150;
 const KEEP_RUNS = 48;
+// Hourly series are ~700 KB per run against ~200 KB for rankings, and nothing older than
+// the current run is ever charted, so they are pruned on their own much shorter leash.
+const KEEP_SERIES_RUNS = 3;
+const SERIES_HOURS = 72;
+const SERIES_ENSEMBLE_HOURS = 48;
 
 function nowIso() {
   return new Date().toISOString();
@@ -137,6 +142,133 @@ function errorMessage(e) {
   return String(e && e.message ? e.message : e);
 }
 
+function roundTo(value, factor) {
+  if (value === null || value === undefined || isNaN(value)) return null;
+  return Math.round(value * factor) / factor;
+}
+
+/** Fixed-length column: short series are padded with nulls, never with zeros. */
+function column(values, length, factor) {
+  const out = [];
+  for (let i = 0; i < length; i++) {
+    const v = values && i < values.length ? values[i] : null;
+    out.push(factor ? roundTo(v, factor) : (v === undefined ? null : v));
+  }
+  return out;
+}
+
+/** 0/1 per hour, so the chart can draw fallback-filled hours lighter. */
+function flagColumn(flags, length) {
+  const out = [];
+  for (let i = 0; i < length; i++) out.push(flags && flags[i] ? 1 : 0);
+  return out;
+}
+
+/**
+ * Running total of hourly increments, rounded, stopping at the first unknown hour.
+ * Cumulative because that is what the chart draws; summing a prefix of the increments
+ * afterwards would repeat work the collector can do once.
+ */
+function cumulative(increments, length) {
+  const out = [];
+  let total = 0;
+  let open = true;
+  for (let i = 0; i < length; i++) {
+    const v = increments && i < increments.length ? increments[i] : null;
+    if (!open || v === null || v === undefined || isNaN(v)) {
+      open = false;
+      out.push(null);
+      continue;
+    }
+    total += v;
+    out.push(roundTo(total, 100));
+  }
+  return out;
+}
+
+/**
+ * The hourly payload stored per run x resort. Built from the same arrays and the same
+ * per-hour ratio the ranking used, so the bars add up to the row's numbers.
+ *
+ * @param {object} ranking  pb_hooks/lib/ranking.js
+ * @param {object} base     forecast series from openmeteo.parseForecast
+ * @param {object|null} ens ensemble series (cm increments) or null
+ * @param {{model: string, fallback: string, ensembleModel: string}} cfg
+ */
+function buildSeriesHours(ranking, base, ens, cfg) {
+  const params = base.params || {};
+  const sf = params.sf || [];
+  const t2 = params['2t'] || [];
+  const snowCm = ranking.hourlySnowCm(sf, t2);
+  const slr = [];
+  for (let i = 0; i < SERIES_HOURS; i++) {
+    const temp = i < t2.length ? t2[i] : null;
+    const water = i < sf.length ? sf[i] : null;
+    // the ratio is a property of the air, not of the snow: present whenever the hour is
+    const known = (temp !== null && temp !== undefined) || (water !== null && water !== undefined);
+    slr.push(known ? ranking.slrForTemp(temp) : null);
+  }
+  const flags = base.filledFlags || {};
+  const hours = {
+    model: cfg.model,
+    fallback: cfg.fallback,
+    sf_mm: column(sf, SERIES_HOURS, 100),
+    slr: slr,
+    snow_cm: column(snowCm, SERIES_HOURS, 100),
+    rain_mm: column(params.rain, SERIES_HOURS, 100),
+    snowlmt_m: column(params.snowlmt, SERIES_HOURS, 1),
+    t2m_c: column(params['2t'], SERIES_HOURS, 10),
+    gust_ms: column(params['10fg'], SERIES_HOURS, 10),
+    filled: {
+      sf: flagColumn(flags.sf, SERIES_HOURS),
+      snowlmt: flagColumn(flags.snowlmt, SERIES_HOURS),
+      t2m: flagColumn(flags['2t'], SERIES_HOURS),
+      gust: flagColumn(flags['10fg'], SERIES_HOURS),
+      rain: flagColumn(flags.rain, SERIES_HOURS),
+    },
+    ens: null,
+  };
+  if (ens && ens.params && ens.params.sf_cm_p50) {
+    hours.ens = {
+      model: cfg.ensembleModel,
+      members: ens.members || null,
+      p10_cm: cumulative(ens.params.sf_cm_p10, SERIES_ENSEMBLE_HOURS),
+      p50_cm: cumulative(ens.params.sf_cm_p50, SERIES_ENSEMBLE_HOURS),
+      p90_cm: cumulative(ens.params.sf_cm_p90, SERIES_ENSEMBLE_HOURS),
+    };
+  }
+  return hours;
+}
+
+function saveSeries(app, runId, resortId, startIso, hours) {
+  const collection = app.findCollectionByNameOrId('series');
+  const rec = new Record(collection);
+  rec.set('run', runId);
+  rec.set('resort', resortId);
+  rec.set('start', startIso);
+  rec.set('hours', hours);
+  app.save(rec);
+}
+
+/**
+ * Drop the hourly series of every run older than the newest KEEP_SERIES_RUNS successful
+ * ones. Independent of run pruning (48 runs) on purpose: series are the bulky part, and a
+ * run row with no series still shows its rankings.
+ */
+function pruneSeries(app) {
+  const keep = app.findRecordsByFilter('runs', 'status = "ok"', '-finished_at', KEEP_SERIES_RUNS, 0);
+  const parts = [];
+  const params = {};
+  for (let i = 0; i < keep.length; i++) {
+    parts.push('run != {:keep' + i + '}');
+    params['keep' + i] = keep[i].id;
+  }
+  const filter = parts.length ? parts.join(' && ') : 'id != ""';
+  const old = app.findRecordsByFilter('series', filter, '', 0, 0, params);
+  for (let i = 0; i < old.length; i++) app.delete(old[i]);
+  return old.length;
+}
+
 /** Resorts grouped by the Open-Meteo model of their country, in first-seen order. */
 function groupByModel(resorts, modelFor) {
   const groups = [];
@@ -258,7 +390,13 @@ function run(app, opts) {
     try {
       const all = [];
       for (let i = 0; i < resorts.length; i++) all.push({ lat: resorts[i].lat, lon: resorts[i].lon });
-      const res = om.fetchEnsemble(http, { points: all, model: om.ENSEMBLE.model }, fetchOpts);
+      // slrForTemp is injected: the adapter converts every member hour by hour with its
+      // own temperature, so the band is in cm on the same scale as the rows and the chart.
+      const res = om.fetchEnsemble(http, {
+        points: all,
+        model: om.ENSEMBLE.model,
+        slrForTemp: ranking.slrForTemp,
+      }, fetchOpts);
       ensemble = om.indexByCoord(res.series);
       weight += res.weight;
       for (let e = 0; e < res.errors.length; e++) {
@@ -302,7 +440,7 @@ function run(app, opts) {
           gridElevationM: base.elevationM,
           ensemble: ens ? om.ENSEMBLE.model + ' (' + ens.members + ' members)' : null,
         };
-        entries.push({ resort: resort, ranked: ranked });
+        entries.push({ resort: resort, ranked: ranked, forecast: base, ensemble: ens, config: cfg });
         if (referenceTime) usedRunTimes.push(referenceTime);
       } catch (e) {
         errorList.push({ source: 'ranking', code: 'rank_failed', message: resort.slug + ': ' + errorMessage(e) });
@@ -334,11 +472,25 @@ function run(app, opts) {
     row.position = i + 1;
     row.passes = entries[i].resort.passes;
     saveRanking(app, runRecord.id, entries[i].resort.record, row);
+    // The chart reads this; a failure here must not cost the row itself.
+    try {
+      const base = entries[i].forecast;
+      const hours = buildSeriesHours(ranking, base, entries[i].ensemble, {
+        model: entries[i].config.model,
+        fallback: om.FALLBACK.model,
+        ensembleModel: om.ENSEMBLE.model,
+      });
+      saveSeries(app, runRecord.id, entries[i].resort.id, base.timestamps[0], hours);
+    } catch (e) {
+      errorList.push({ source: 'series', code: 'series_failed', message: entries[i].resort.slug + ': ' + errorMessage(e) });
+    }
   }
 
   const pruned = pruneRuns(app);
+  const prunedSeries = pruneSeries(app);
   log('run ' + referenceTime + ': ' + entries.length + '/' + resorts.length + ' ranked, ~' + Math.round(weight)
-    + ' api calls, ' + errorList.length + ' issue(s), ' + pruned + ' old run(s) pruned');
+    + ' api calls, ' + errorList.length + ' issue(s), ' + pruned + ' old run(s) and '
+    + prunedSeries + ' old series pruned');
 
   return {
     status: entries.length ? 'ok' : 'error',
@@ -354,11 +506,15 @@ function run(app, opts) {
 module.exports = {
   run: run,
   ensureResorts: ensureResorts,
+  buildSeriesHours: buildSeriesHours,
+  cumulative: cumulative,
   coordKey: coordKey,
   groupByModel: groupByModel,
   summariseMissing: summariseMissing,
   minutesSince: minutesSince,
   oldest: oldest,
   KEEP_RUNS: KEEP_RUNS,
+  KEEP_SERIES_RUNS: KEEP_SERIES_RUNS,
+  SERIES_HOURS: SERIES_HOURS,
   MIN_INTERVAL_MINUTES: MIN_INTERVAL_MINUTES,
 };

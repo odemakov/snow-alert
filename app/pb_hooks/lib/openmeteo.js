@@ -21,11 +21,13 @@ const CHUNK_SIZE = 50;
 // Open-Meteo name -> the parameter name ranking.js reads.
 const VARIABLES = {
   snowfall_water_equivalent: 'sf', // mm, frozen precipitation as water; ranking applies SLR
+  precipitation: 'rain', // mm total; parseForecast turns it into rain = precipitation - sf
   snowfall_height: 'snowlmt', // m above sea level
   temperature_2m: '2t', // degC
   wind_gusts_10m: '10fg', // m/s with wind_speed_unit=ms
 };
-const ENSEMBLE_VARIABLE = 'snowfall_water_equivalent';
+// 5 variables x 2 models = 10, the maximum that still weighs one call per location.
+const ENSEMBLE_VARIABLES = ['snowfall_water_equivalent', 'temperature_2m'];
 
 // Fills null hours of every national model: horizon tails and FR (no snowfall_height).
 const FALLBACK = { model: 'icon_seamless', metaDomain: 'dwd_icon_d2_native', credit: 'DWD' };
@@ -130,26 +132,52 @@ function column(hourly, variable, model, modelCount) {
 
 /**
  * Per hour: national model first, fallback where it is null.
- * @returns {{values: (number|null)[], filled: number}}
+ * `flags[i]` is 1 when hour i came from the fallback model, so the chart can draw those
+ * bars differently instead of only showing a total count.
+ * @returns {{values: (number|null)[], filled: number, flags: number[]}}
  */
 function fillNulls(primary, fallback, length) {
   const values = [];
+  const flags = [];
   let filled = 0;
   for (let i = 0; i < length; i++) {
     const a = primary ? primary[i] : null;
     if (a !== null && a !== undefined) {
       values.push(a);
+      flags.push(0);
       continue;
     }
     const b = fallback ? fallback[i] : null;
     if (b !== null && b !== undefined) {
       values.push(b);
+      flags.push(1);
       filled++;
     } else {
       values.push(null);
+      flags.push(0);
     }
   }
-  return { values: values, filled: filled };
+  return { values: values, filled: filled, flags: flags };
+}
+
+/**
+ * Liquid rain per hour: total precipitation minus its frozen part. Open-Meteo never
+ * reported more snowfall water equivalent than precipitation, but clamp at 0 anyway.
+ * Unknown (null) whenever either input is unknown: a missing sf would otherwise turn the
+ * whole precipitation into rain.
+ */
+function deriveRain(precipitation, sf, length) {
+  const out = [];
+  for (let i = 0; i < length; i++) {
+    const p = precipitation ? precipitation[i] : null;
+    const s = sf ? sf[i] : null;
+    if (p === null || p === undefined || s === null || s === undefined) {
+      out.push(null);
+      continue;
+    }
+    out.push(Math.max(0, Math.round((p - s) * 1000) / 1000));
+  }
+  return out;
 }
 
 /**
@@ -168,13 +196,17 @@ function parseForecast(payload, points, models) {
     const length = hourly.time.length;
     const params = {};
     const filled = {};
+    const flags = {};
     for (let j = 0; j < names.length; j++) {
       const primary = column(hourly, names[j], models[0], models.length);
       const fallback = models.length > 1 ? column(hourly, names[j], models[1], models.length) : null;
       const merged = fillNulls(primary, fallback, length);
       params[VARIABLES[names[j]]] = merged.values;
       filled[VARIABLES[names[j]]] = merged.filled;
+      flags[VARIABLES[names[j]]] = merged.flags;
     }
+    // `rain` arrives as total precipitation; it only becomes rain once sf is subtracted.
+    params.rain = deriveRain(params.rain, params.sf, length);
     series.push({
       // requested vs returned grid point, so a wrong catalogue coordinate is visible
       requested: points[i],
@@ -183,6 +215,7 @@ function parseForecast(payload, points, models) {
       timestamps: isoTimes(hourly.time),
       params: params,
       filledFromFallback: filled,
+      filledFlags: flags,
     });
   }
   return series;
@@ -242,30 +275,67 @@ function cumulativePercentiles(members, length, ps) {
   return out;
 }
 
-/** Control run plus every `<var>_memberNN` column. */
-function memberColumns(hourly, variable) {
-  const cols = [];
+/**
+ * Member suffixes of a variable: '' for the control run, '_memberNN' for the rest.
+ * Returned as suffixes, not columns, so snowfall and temperature can be paired per member.
+ */
+function memberSuffixes(hourly, variable) {
+  const out = [];
   const keys = Object.keys(hourly);
   for (let i = 0; i < keys.length; i++) {
-    if (keys[i] === variable || keys[i].indexOf(variable + '_member') === 0) cols.push(hourly[keys[i]]);
+    if (keys[i] === variable) out.push('');
+    else if (keys[i].indexOf(variable + '_member') === 0) out.push(keys[i].slice(variable.length));
   }
-  return cols;
+  return out;
 }
 
-/** One series per point with sf_p10/sf_p50/sf_p90 hourly increments. */
-function parseEnsemble(payload, points) {
+/**
+ * One member's hourly water equivalent converted to cm with its own temperature, hour by
+ * hour. Converting before the percentiles keeps the band on the same scale as the chart
+ * bars; converting afterwards would apply one resort-wide ratio to every member.
+ */
+function memberCm(sf, t2, length, slrForTemp) {
+  const out = [];
+  for (let i = 0; i < length; i++) {
+    const mm = sf ? sf[i] : null;
+    if (mm === null || mm === undefined) {
+      out.push(null);
+      continue;
+    }
+    out.push(mm * slrForTemp(t2 ? t2[i] : null));
+  }
+  return out;
+}
+
+/**
+ * One series per point with sf_cm_p10/p50/p90 hourly increments, in cm of snow.
+ * The `_cm_` in the names is deliberate: a mm/cm mix-up downstream fails loudly.
+ * @param {Function} slrForTemp  ranking.slrForTemp, injected so this file stays pure.
+ */
+function parseEnsemble(payload, points, slrForTemp) {
+  if (typeof slrForTemp !== 'function') throw new Error('parseEnsemble needs a slrForTemp function');
   const list = asLocations(payload, points.length);
   const series = [];
   for (let i = 0; i < list.length; i++) {
     const hourly = list[i].hourly;
-    const members = memberColumns(hourly, ENSEMBLE_VARIABLE);
-    const pct = cumulativePercentiles(members, hourly.time.length, PERCENTILES);
+    const length = hourly.time.length;
+    const suffixes = memberSuffixes(hourly, ENSEMBLE_VARIABLES[0]);
+    const members = [];
+    for (let m = 0; m < suffixes.length; m++) {
+      members.push(memberCm(
+        hourly[ENSEMBLE_VARIABLES[0] + suffixes[m]],
+        hourly[ENSEMBLE_VARIABLES[1] + suffixes[m]],
+        length,
+        slrForTemp
+      ));
+    }
+    const pct = cumulativePercentiles(members, length, PERCENTILES);
     series.push({
       requested: points[i],
       gridPoint: { lat: list[i].latitude, lon: list[i].longitude },
       timestamps: isoTimes(hourly.time),
       members: members.length,
-      params: { sf_p10: pct[10], sf_p50: pct[50], sf_p90: pct[90] },
+      params: { sf_cm_p10: pct[10], sf_cm_p50: pct[50], sf_cm_p90: pct[90] },
     });
   }
   return series;
@@ -372,15 +442,18 @@ function fetchForecast(http, req, opts) {
   }, function (json, points) { return parseForecast(json, points, models); }, opts);
 }
 
-/** Ensemble percentiles for any points. */
+/**
+ * Ensemble percentiles for any points, in cm.
+ * @param {{points: object[], slrForTemp: Function, model?: string, hours?: number, chunkSize?: number}} req
+ */
 function fetchEnsemble(http, req, opts) {
   return fetchChunks(http, ENSEMBLE_URL, {
     points: req.points,
-    hourly: [ENSEMBLE_VARIABLE],
+    hourly: ENSEMBLE_VARIABLES,
     models: [req.model || ENSEMBLE.model],
     hours: req.hours || ENSEMBLE_HOURS,
     chunkSize: req.chunkSize,
-  }, parseEnsemble, opts);
+  }, function (json, points) { return parseEnsemble(json, points, req.slrForTemp); }, opts);
 }
 
 /**
@@ -419,6 +492,7 @@ module.exports = {
   ENSEMBLE_HOURS: ENSEMBLE_HOURS,
   CHUNK_SIZE: CHUNK_SIZE,
   VARIABLES: VARIABLES,
+  ENSEMBLE_VARIABLES: ENSEMBLE_VARIABLES,
   MODELS: MODELS,
   FALLBACK: FALLBACK,
   ENSEMBLE: ENSEMBLE,

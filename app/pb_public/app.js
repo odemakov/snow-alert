@@ -42,6 +42,10 @@ const FLAGS = {
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const SORTS = ['score', 'snow24_cm', 'snow48_cm', 'snow_full_cm', 'p90_cm'];
+// Hourly series per ranking row id: fetched on the first tap, then kept (one run's series
+// never changes). `open` survives the re-render a filter change causes.
+const charts = { cache: {}, open: {} };
+const CHART_HOURS = 72;
 const state = { rows: [], sort: 'score', query: '', countries: [], passes: [], skipasses: [], run: null };
 
 // Filters live in the query string so a filtered list can be shared as a link.
@@ -193,7 +197,8 @@ async function load() {
     return;
   }
   const [rankings, passes] = await Promise.all([
-    get(`${API}/rankings/records?perPage=200&sort=position&filter=${encodeURIComponent(`run = "${run.id}"`)}`),
+    // expand=resort carries base_m/peak_m for the chart's snow-line marks
+    get(`${API}/rankings/records?perPage=200&sort=position&expand=resort&filter=${encodeURIComponent(`run = "${run.id}"`)}`),
     get(`${API}/skipasses/records?perPage=50&sort=name&filter=${encodeURIComponent('enabled = true')}`)
       .catch(() => ({ items: [] })),
   ]);
@@ -319,7 +324,7 @@ function render() {
     const missing = factors.missing || {};
 
     const numbers = el('div', { class: 'numbers' }, [
-      el('span', { title: 'fresh snow over the next 1 / 2 / 3 days (24 / 48 / 72 hourly steps)' }, [
+      el('span', { title: 'cumulative fresh snow from now over the next 24 / 48 / 72 hourly steps' }, [
         document.createTextNode('Next: 1 day: '),
         el('b', { text: fmt(row.snow24_cm, ' cm') }),
         document.createTextNode(', 2 days: '),
@@ -337,7 +342,7 @@ function render() {
       infoEl([
         el('p', { text: 'New-snow numbers come from the deterministic Open-Meteo forecast of the national model for the resort country (snowfall water equivalent × SLR).' }),
         el('ul', {}, [
-          el('li', { text: 'Next 1 / 2 / 3 days — fresh snow summed over the next 24 / 48 / 72 hourly steps; hours past the national model horizon come from DWD ICON.' }),
+          el('li', { text: 'Next 1 / 2 / 3 days — cumulative fresh snow from now, summed hour by hour at each hour\'s own SLR over the next 24 / 48 / 72 hourly steps. The 3-day value is a rolling 72 h window, not calendar days, and is outside the ensemble horizon and the score; hours past the national model horizon come from DWD ICON.' }),
           el('li', { text: 'snow line vs base — mean modelled snow line over 2 days against the resort base altitude. Base ≈ line is marginal; 200 m above gets full credit, 400 m below gets none.' }),
           el('li', { text: 'slr — snow-to-liquid ratio, cm snow per mm water, derived from the mean temperature over the next day and clamped to 0.7–1.5.' }),
         ]),
@@ -416,22 +421,440 @@ function render() {
       ]),
     ]);
     if (notes.length) details.appendChild(el('p', { class: 'meta', text: notes.join(' · ') }));
-    list.appendChild(el('li', { class: 'row' }, [
-      el('div', { class: 'row-head' }, [
-        el('span', { class: 'pos', text: String(index + 1) }),
-        el('span', { class: 'name', text: row.resort_name || 'unknown' }),
-        flagEl(row.country),
-        badges,
-        el('span', { class: 'score-group' }, [
-          confBadge,
-          confHelp,
-          el('span', { class: 'score', text: fmt(row.score), title: 'weighted score, 0-100' }),
-        ]),
+
+    // Tapping the row head opens the hourly chart below the numbers. The chart host keeps
+    // its row id so a background fetch can find it again after a re-render.
+    const chartHost = el('div', { class: 'chart', 'data-chart': row.id });
+    chartHost.hidden = !charts.open[row.id];
+    const head = el('div', {
+      class: 'row-head',
+      role: 'button',
+      tabindex: '0',
+      'aria-expanded': charts.open[row.id] ? 'true' : 'false',
+      title: 'show the hourly forecast behind these numbers',
+    }, [
+      el('span', { class: 'pos', text: String(index + 1) }),
+      el('span', { class: 'name', text: row.resort_name || 'unknown' }),
+      flagEl(row.country),
+      badges,
+      el('span', { class: 'score-group' }, [
+        confBadge,
+        confHelp,
+        el('span', { class: 'score', text: fmt(row.score), title: 'weighted score, 0-100' }),
       ]),
-      numbers,
-      details,
-    ]));
+    ]);
+    const li = el('li', { class: 'row', 'data-row': row.id }, [head, numbers, chartHost, details]);
+    list.appendChild(li);
+    if (charts.open[row.id]) openChart(chartHost, row);
   });
+}
+
+// ---- hourly chart -------------------------------------------------------------------
+// One SVG per opened row, three stacked panels over one 72 h time axis: snow and rain
+// bars with the cumulative line and the ensemble band, the snow line against base and
+// peak, temperature and gusts. Everything comes from one `series` record; the numbers in
+// the row above are the sums of these bars.
+
+const CHART_PAD = { l: 32, r: 36, t: 10, b: 18 };
+const CHART_PANELS = { snow: 108, line: 66, temp: 66, gap: 16 };
+const CHART_MIN_W = 260;
+const CHART_MAX_W = 960;
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+function svgEl(tag, attrs) {
+  const node = document.createElementNS(SVG_NS, tag);
+  Object.entries(attrs || {}).forEach(([key, value]) => {
+    if (key === 'text') node.textContent = value;
+    else node.setAttribute(key, String(value));
+  });
+  return node;
+}
+
+function maxOf(lists, floor) {
+  let max = floor;
+  lists.forEach((values) => {
+    (values || []).forEach((v) => {
+      if (v !== null && v !== undefined && !Number.isNaN(v) && v > max) max = v;
+    });
+  });
+  return max;
+}
+
+function minOf(lists, ceiling) {
+  let min = ceiling;
+  lists.forEach((values) => {
+    (values || []).forEach((v) => {
+      if (v !== null && v !== undefined && !Number.isNaN(v) && v < min) min = v;
+    });
+  });
+  return min;
+}
+
+// Running total that skips unknown hours instead of resetting: the cumulative line is the
+// sum of what is known, exactly like the row's window numbers.
+function runningTotal(values) {
+  const out = [];
+  let total = 0;
+  for (let i = 0; i < CHART_HOURS; i++) {
+    const v = values && values[i];
+    if (v !== null && v !== undefined && !Number.isNaN(v)) total += v;
+    out.push(Math.round(total * 100) / 100);
+  }
+  return out;
+}
+
+/** Path through hourly values, broken wherever an hour is unknown. */
+function linePath(values, xFor, yFor) {
+  let d = '';
+  let pen = false;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (v === null || v === undefined || Number.isNaN(v)) { pen = false; continue; }
+    d += (pen ? 'L' : 'M') + xFor(i).toFixed(1) + ' ' + yFor(v).toFixed(1) + ' ';
+    pen = true;
+  }
+  return d.trim();
+}
+
+function hourDate(startMs, i) {
+  return new Date(startMs + i * 3600000);
+}
+
+function hourLabel(date) {
+  const p = (n) => String(n).padStart(2, '0');
+  return DAY_NAMES[date.getDay()] + ' ' + date.getDate() + ' ' + MONTH_NAMES[date.getMonth()]
+    + ', ' + p(date.getHours()) + ':00';
+}
+
+function modelAt(hours, flagKey, i) {
+  const flags = (hours.filled || {})[flagKey];
+  return flags && flags[i] ? hours.fallback : hours.model;
+}
+
+function tipRow(label, value, model) {
+  return el('div', { class: 'tip-row' }, [
+    el('span', { class: 'tip-key', text: label }),
+    el('span', { class: 'tip-val', text: value }),
+    el('span', { class: 'tip-src', text: model || '' }),
+  ]);
+}
+
+/** The tooltip body for one hour: every value plus which model supplied it. */
+function chartTooltip(entry, index) {
+  const h = entry.hours;
+  const box = el('div', { class: 'chart-tip-body' });
+  box.appendChild(el('div', { class: 'tip-head', text: hourLabel(hourDate(entry.startMs, index)) }));
+  const snow = h.snow_cm[index];
+  const water = h.sf_mm[index];
+  const ratio = h.slr[index];
+  box.appendChild(tipRow('snow', snow === null || snow === undefined ? '—'
+    : fmt(snow, ' cm') + ' (' + fmt(water, ' mm') + ' × ' + fmt(ratio) + ')', modelAt(h, 'sf', index)));
+  box.appendChild(tipRow('rain', fmt(h.rain_mm[index], ' mm'), modelAt(h, 'rain', index)));
+  box.appendChild(tipRow('snow line', fmt(h.snowlmt_m[index], ' m'), modelAt(h, 'snowlmt', index)));
+  box.appendChild(tipRow('temp', fmt(h.t2m_c[index], ' °C'), modelAt(h, 't2m', index)));
+  box.appendChild(tipRow('gust', fmt(h.gust_ms[index], ' m/s'), modelAt(h, 'gust', index)));
+  if (h.ens && h.ens.p50_cm && index < h.ens.p50_cm.length && h.ens.p50_cm[index] !== null) {
+    box.appendChild(tipRow('ensemble', fmt(h.ens.p10_cm[index]) + '–' + fmt(h.ens.p90_cm[index], ' cm')
+      + ' (p50 ' + fmt(h.ens.p50_cm[index]) + ')', h.ens.model));
+  }
+  return box;
+}
+
+/**
+ * Build the chart for one series record.
+ * @param {{startMs: number, hours: object}} entry
+ * @param {object} row  the ranking record, for base/peak marks
+ * @param {number} width  measured container width in CSS px
+ */
+function buildChart(entry, row, width) {
+  const h = entry.hours;
+  const W = Math.max(CHART_MIN_W, Math.min(CHART_MAX_W, Math.round(width)));
+  const innerW = W - CHART_PAD.l - CHART_PAD.r;
+  const barW = innerW / CHART_HOURS;
+  const snowTop = CHART_PAD.t;
+  const snowBottom = snowTop + CHART_PANELS.snow;
+  const lineTop = snowBottom + CHART_PANELS.gap;
+  const lineBottom = lineTop + CHART_PANELS.line;
+  const tempTop = lineBottom + CHART_PANELS.gap;
+  const tempBottom = tempTop + CHART_PANELS.temp;
+  const H = tempBottom + CHART_PAD.b;
+
+  const left = (i) => CHART_PAD.l + i * barW;
+  const mid = (i) => CHART_PAD.l + (i + 0.5) * barW;
+  const scale = (v, lo, hi, top, bottom) => bottom - ((v - lo) / (hi - lo || 1)) * (bottom - top);
+
+  const svg = svgEl('svg', {
+    class: 'chart-svg',
+    width: W,
+    height: H,
+    viewBox: '0 0 ' + W + ' ' + H,
+    role: 'img',
+    'aria-label': 'hourly forecast for ' + (row.resort_name || 'this resort'),
+  });
+
+  // --- shared background: day separators, +24/+48 marks, past hours ---
+  for (let i = 0; i < CHART_HOURS; i++) {
+    const date = hourDate(entry.startMs, i);
+    if (date.getHours() !== 0) continue;
+    svg.appendChild(svgEl('line', { class: 'c-midnight', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: tempBottom }));
+    svg.appendChild(svgEl('text', {
+      class: 'c-axis c-right', x: left(i) + 3, y: H - 6,
+      text: DAY_NAMES[date.getDay()] + ' ' + date.getDate() + ' ' + MONTH_NAMES[date.getMonth()],
+    }));
+  }
+  [24, 48].forEach((i) => {
+    svg.appendChild(svgEl('line', { class: 'c-daymark', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: tempBottom }));
+    svg.appendChild(svgEl('text', {
+      class: 'c-axis c-daymark-label', x: left(i), y: CHART_PAD.t + 8,
+      text: i === 24 ? '1 day' : '2 days',
+    }));
+  });
+  const elapsed = (Date.now() - entry.startMs) / 3600000;
+  if (elapsed > 0) {
+    const until = Math.min(CHART_HOURS, elapsed);
+    svg.appendChild(svgEl('rect', {
+      class: 'c-past', x: CHART_PAD.l, y: CHART_PAD.t,
+      width: Math.max(0, until * barW), height: tempBottom - CHART_PAD.t,
+    }));
+  }
+
+  // --- panel 1: snow and rain bars, cumulative line, ensemble band ---
+  const barMax = maxOf([h.snow_cm, h.rain_mm], 1);
+  for (let i = 0; i < CHART_HOURS; i++) {
+    const snow = h.snow_cm[i];
+    const rain = h.rain_mm[i];
+    const half = Math.max(0.6, barW / 2 - 0.3);
+    if (snow !== null && snow !== undefined && snow > 0) {
+      const top = scale(snow, 0, barMax, snowTop, snowBottom);
+      svg.appendChild(svgEl('rect', {
+        class: 'c-snow' + ((h.filled || {}).sf && h.filled.sf[i] ? ' c-filled' : ''),
+        x: left(i), y: top, width: half, height: Math.max(0.5, snowBottom - top),
+      }));
+    }
+    if (rain !== null && rain !== undefined && rain > 0) {
+      const top = scale(rain, 0, barMax, snowTop, snowBottom);
+      svg.appendChild(svgEl('rect', {
+        class: 'c-rain' + ((h.filled || {}).rain && h.filled.rain[i] ? ' c-filled' : ''),
+        x: left(i) + barW / 2, y: top, width: half, height: Math.max(0.5, snowBottom - top),
+      }));
+    }
+  }
+  const cum = runningTotal(h.snow_cm);
+  const band = h.ens && h.ens.p90_cm ? h.ens : null;
+  const cumMax = Math.max(1, maxOf([cum, band ? band.p90_cm : null], 0));
+  const cumY = (v) => scale(v, 0, cumMax, snowTop, snowBottom);
+  if (band) {
+    let upper = '';
+    let lower = '';
+    let n = 0;
+    for (let i = 0; i < band.p90_cm.length && i < CHART_HOURS; i++) {
+      if (band.p90_cm[i] === null || band.p10_cm[i] === null) break;
+      upper += (n ? 'L' : 'M') + mid(i).toFixed(1) + ' ' + cumY(band.p90_cm[i]).toFixed(1) + ' ';
+      lower = 'L' + mid(i).toFixed(1) + ' ' + cumY(band.p10_cm[i]).toFixed(1) + ' ' + lower;
+      n++;
+    }
+    if (n > 1) {
+      svg.appendChild(svgEl('path', { class: 'c-band', d: upper + lower + 'Z' }));
+      svg.appendChild(svgEl('path', { class: 'c-p50', d: linePath(band.p50_cm.slice(0, n), mid, cumY) }));
+    }
+  }
+  svg.appendChild(svgEl('path', { class: 'c-cum', d: linePath(cum, mid, cumY) }));
+  svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: snowTop + 8, text: fmt(barMax) }));
+  svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: snowBottom, text: 'cm/h' }));
+  svg.appendChild(svgEl('text', {
+    class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: snowTop + 8, text: fmt(cumMax),
+  }));
+  svg.appendChild(svgEl('text', { class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: snowBottom, text: 'Σ cm' }));
+
+  // --- panel 2: snow line, with the resort base and peak as horizontal marks ---
+  const snowLineFactor = (row.factors || {}).snowLine || {};
+  const baseM = snowLineFactor.baseM === undefined || snowLineFactor.baseM === null
+    ? (row.expand && row.expand.resort ? row.expand.resort.base_m : null)
+    : snowLineFactor.baseM;
+  const peakM = row.expand && row.expand.resort ? row.expand.resort.peak_m : null;
+  const marks = [baseM, peakM].filter((v) => v !== null && v !== undefined);
+  const lineHi = maxOf([h.snowlmt_m, marks], -Infinity);
+  const lineLo = minOf([h.snowlmt_m, marks], Infinity);
+  if (lineHi > -Infinity && lineLo < Infinity) {
+    const padM = Math.max(50, (lineHi - lineLo) * 0.1);
+    const hi = lineHi + padM;
+    const lo = Math.max(0, lineLo - padM);
+    const yFor = (v) => scale(v, lo, hi, lineTop, lineBottom);
+    [[baseM, 'base'], [peakM, 'peak']].forEach(([value, label]) => {
+      if (value === null || value === undefined) return;
+      svg.appendChild(svgEl('line', {
+        class: 'c-mark', x1: CHART_PAD.l, x2: W - CHART_PAD.r, y1: yFor(value), y2: yFor(value),
+      }));
+      svg.appendChild(svgEl('text', {
+        class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: yFor(value) + 3,
+        text: label,
+      }));
+    });
+    svg.appendChild(svgEl('path', { class: 'c-snowlmt', d: linePath(h.snowlmt_m, mid, yFor) }));
+    svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: lineTop + 8, text: Math.round(hi) }));
+    svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: lineBottom, text: 'm' }));
+  } else {
+    svg.appendChild(svgEl('text', {
+      class: 'c-axis c-note', x: CHART_PAD.l + 4, y: (lineTop + lineBottom) / 2, text: 'no snow line in this run',
+    }));
+  }
+
+  // --- panel 3: temperature with a 0 C reference, gusts on their own scale ---
+  const tHi = Math.ceil(maxOf([h.t2m_c, [0]], -Infinity));
+  const tLo = Math.floor(minOf([h.t2m_c, [0]], Infinity));
+  const tempY = (v) => scale(v, tLo, tHi, tempTop, tempBottom);
+  svg.appendChild(svgEl('line', {
+    class: 'c-zero', x1: CHART_PAD.l, x2: W - CHART_PAD.r, y1: tempY(0), y2: tempY(0),
+  }));
+  svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: tempY(0) + 3, text: '0°' }));
+  svg.appendChild(svgEl('path', { class: 'c-temp', d: linePath(h.t2m_c, mid, tempY) }));
+  const gustMax = Math.max(1, maxOf([h.gust_ms], 0));
+  svg.appendChild(svgEl('path', {
+    class: 'c-gust', d: linePath(h.gust_ms, mid, (v) => scale(v, 0, gustMax, tempTop, tempBottom)),
+  }));
+  svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: tempTop + 8, text: tHi + '°' }));
+  svg.appendChild(svgEl('text', {
+    class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: tempTop + 8, text: fmt(gustMax, ' m/s'),
+  }));
+
+  // --- cursor + tooltip ---
+  const cursor = svgEl('line', { class: 'c-cursor', x1: 0, x2: 0, y1: CHART_PAD.t, y2: tempBottom, hidden: 'true' });
+  svg.appendChild(cursor);
+
+  const tip = el('div', { class: 'chart-tip' });
+  tip.hidden = true;
+  const wrap = el('div', { class: 'chart-wrap' }, [svg, tip]);
+
+  const indexAt = (clientX) => {
+    const box = svg.getBoundingClientRect();
+    const x = clientX - box.left - CHART_PAD.l;
+    return Math.max(0, Math.min(CHART_HOURS - 1, Math.floor(x / barW)));
+  };
+  const show = (clientX) => {
+    const i = indexAt(clientX);
+    cursor.setAttribute('x1', mid(i));
+    cursor.setAttribute('x2', mid(i));
+    cursor.removeAttribute('hidden');
+    tip.textContent = '';
+    tip.appendChild(chartTooltip(entry, i));
+    tip.hidden = false;
+    const tipW = tip.offsetWidth || 180;
+    tip.style.left = Math.max(0, Math.min(W - tipW, mid(i) - tipW / 2)) + 'px';
+  };
+  const hide = () => {
+    cursor.setAttribute('hidden', 'true');
+    tip.hidden = true;
+  };
+  let dragging = false;
+  svg.addEventListener('pointerdown', (event) => {
+    dragging = true;
+    show(event.clientX);
+  });
+  svg.addEventListener('pointermove', (event) => {
+    if (event.pointerType === 'mouse' || dragging) show(event.clientX);
+  });
+  svg.addEventListener('pointerup', () => { dragging = false; });
+  svg.addEventListener('pointercancel', () => { dragging = false; hide(); });
+  svg.addEventListener('pointerleave', (event) => {
+    dragging = false;
+    if (event.pointerType === 'mouse') hide();
+  });
+
+  const legend = el('p', { class: 'meta chart-legend' }, [
+    el('span', { class: 'key k-snow', text: 'snow cm/h' }),
+    el('span', { class: 'key k-rain', text: 'rain mm/h' }),
+    el('span', { class: 'key k-cum', text: 'cumulative cm' }),
+    el('span', { class: 'key k-band', text: band ? 'ensemble p10–p90, 48 h' : 'no ensemble band' }),
+    el('span', { class: 'key k-temp', text: 'temperature' }),
+    el('span', { class: 'key k-gust', text: 'gusts' }),
+    el('span', { text: 'lighter bars: hours filled from ' + (h.fallback || 'the fallback model') }),
+  ]);
+
+  const fragment = document.createDocumentFragment();
+  fragment.appendChild(wrap);
+  fragment.appendChild(legend);
+  return fragment;
+}
+
+// PocketBase stores the series start as a date field; everything else is in `hours`.
+function seriesEntry(record) {
+  const start = parsePbDate(record.start);
+  return { startMs: start ? start.getTime() : Date.now(), hours: record.hours || {} };
+}
+
+async function loadSeries(row) {
+  const run = state.run;
+  if (!run) return { status: 'missing' };
+  const filter = encodeURIComponent('run = "' + run.id + '" && resort = "' + row.resort + '"');
+  const res = await get(`${API}/series/records?perPage=1&filter=${filter}`);
+  const record = res.items[0];
+  if (!record || !record.hours || !record.hours.snow_cm) return { status: 'missing' };
+  const entry = seriesEntry(record);
+  entry.status = 'ok';
+  return entry;
+}
+
+function paintChart(host, row) {
+  const entry = charts.cache[row.id];
+  host.textContent = '';
+  if (!entry || entry.status === 'loading') {
+    host.appendChild(el('p', { class: 'meta', text: 'loading hourly forecast…' }));
+    return;
+  }
+  if (entry.status === 'missing') {
+    host.appendChild(el('p', { class: 'meta', text: 'no hourly data for this run' }));
+    return;
+  }
+  if (entry.status === 'error') {
+    host.appendChild(el('p', { class: 'meta error', text: 'hourly forecast unavailable: ' + entry.message }));
+    return;
+  }
+  const width = host.getBoundingClientRect().width || host.clientWidth;
+  host.appendChild(buildChart(entry, row, width));
+}
+
+function openChart(host, row) {
+  const cached = charts.cache[row.id];
+  if (cached && cached.status !== 'error') {
+    paintChart(host, row);
+    return;
+  }
+  charts.cache[row.id] = { status: 'loading' };
+  paintChart(host, row);
+  loadSeries(row)
+    .then((entry) => { charts.cache[row.id] = entry; })
+    .catch((error) => { charts.cache[row.id] = { status: 'error', message: error.message }; })
+    .then(() => {
+      if (!charts.open[row.id]) return;
+      const current = document.querySelector('[data-chart="' + row.id + '"]');
+      if (current) paintChart(current, row);
+    });
+}
+
+function toggleChart(li, row) {
+  const host = li.querySelector('[data-chart]');
+  const head = li.querySelector('.row-head');
+  const open = !charts.open[row.id];
+  charts.open[row.id] = open;
+  host.hidden = !open;
+  if (head) head.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) openChart(host, row);
+  else host.textContent = '';
+}
+
+// Re-measure open charts after a resize or an orientation change: the SVG is drawn in
+// real pixels, so it is rebuilt rather than stretched.
+let resizeTimer = null;
+function repaintOpenCharts() {
+  if (resizeTimer) clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    state.rows.forEach((row) => {
+      if (!charts.open[row.id]) return;
+      const host = document.querySelector('[data-chart="' + row.id + '"]');
+      if (host) paintChart(host, row);
+    });
+  }, 150);
 }
 
 // Realtime: a new run inserted by the cron job reloads the list, no polling.
@@ -466,6 +889,33 @@ function revalidate() {
   if (Date.now() - loadedAt < STALE_MS) return;
   load().catch(() => { /* keep showing the rows we already have */ });
 }
+
+// Row tap -> hourly chart. Delegated, because the list is rebuilt on every filter change.
+// Clicks inside an "i" popover or the "why this rank" block keep their own meaning.
+function rowFromEvent(event) {
+  if (event.target.closest('details')) return null;
+  const head = event.target.closest('.row-head');
+  if (!head) return null;
+  const li = head.closest('li.row');
+  if (!li) return null;
+  const id = li.getAttribute('data-row');
+  const matches = state.rows.filter((item) => item.id === id);
+  return matches.length ? { li: li, row: matches[0] } : null;
+}
+
+document.getElementById('list').addEventListener('click', (event) => {
+  const hit = rowFromEvent(event);
+  if (hit) toggleChart(hit.li, hit.row);
+});
+document.getElementById('list').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  const hit = rowFromEvent(event);
+  if (!hit) return;
+  event.preventDefault();
+  toggleChart(hit.li, hit.row);
+});
+window.addEventListener('resize', repaintOpenCharts);
+window.addEventListener('orientationchange', repaintOpenCharts);
 
 document.getElementById('sort').addEventListener('change', (event) => {
   state.sort = event.target.value;

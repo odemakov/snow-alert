@@ -70,12 +70,74 @@ test('ensembleBand returns nulls when the ensemble run is missing (D6)', () => {
   assert.equal(band.p50Cm, null);
 });
 
-test('ensembleBand converts percentiles with the same slr', () => {
-  const ens = series({ sf_p10: flat(1, 61), sf_p50: flat(2, 61), sf_p90: flat(5, 61) }, 61);
-  const band = ranking.ensembleBand(ens, 24, 1.5);
+test('ensembleBand sums the cm percentiles as they come, without a second conversion', () => {
+  const ens = series({ sf_cm_p10: flat(1, 61), sf_cm_p50: flat(2, 61), sf_cm_p90: flat(5, 61) }, 61);
+  const band = ranking.ensembleBand(ens, 24);
   assert.equal(band.available, true);
-  assert.equal(band.p50Cm, 72);
-  assert.equal(band.p90Cm, 180);
+  assert.equal(band.p50Cm, 48);
+  assert.equal(band.p90Cm, 120);
+});
+
+test('ensembleBand ignores an mm-named ensemble instead of reading it as cm', () => {
+  const ens = series({ sf_p10: flat(1, 61), sf_p50: flat(2, 61), sf_p90: flat(5, 61) }, 61);
+  assert.equal(ranking.ensembleBand(ens, 24).available, false);
+});
+
+test('hourlySnowCm converts every hour at its own temperature', () => {
+  const cm = ranking.hourlySnowCm([1, 1, 1, null], [-10, 0, 10, -10]);
+  assert.deepEqual(cm, [1.5, 1, 0.7, null]);
+  assert.deepEqual(ranking.hourlySnowCm([1, 1], [-10, 10], 1.2), [1.2, 1.2]);
+  // no temperature: the documented default ratio, not a guess
+  assert.deepEqual(ranking.hourlySnowCm([2], [null]), [2]);
+});
+
+test('rankResort windows are the sum of the hourly cm, hour by hour', () => {
+  // 1 mm/h, cold for the first day (slr 1.5) and mild afterwards (slr 0.7)
+  const t2 = flat(-10, 24).concat(flat(10, 48));
+  const forecast = series({ sf: flat(1, 72), snowlmt: flat(1000, 72), '2t': t2 }, 72);
+  const cm = ranking.hourlySnowCm(forecast.params.sf, t2);
+  const sum = (n) => Math.round(cm.slice(0, n).reduce((a, b) => a + b, 0) * 10) / 10;
+  const out = ranking.rankResort({ resort: RESORT, forecast: forecast });
+  assert.equal(out.snow24Cm, sum(24));
+  assert.equal(out.snow48Cm, sum(48));
+  assert.equal(out.snowFullCm, sum(72));
+  assert.equal(out.snow24Cm, 36);
+  assert.equal(out.snow48Cm, 36 + 16.8);
+  assert.equal(out.factors.windows.next48h.waterMm, 48);
+});
+
+test('rankResort reports slr as the effective 2-day ratio', () => {
+  const t2 = flat(-10, 24).concat(flat(10, 48));
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(1, 72), snowlmt: flat(1000, 72), '2t': t2 }, 72),
+  });
+  assert.equal(out.slr, Math.round((out.snow48Cm / out.factors.windows.next48h.waterMm) * 100) / 100);
+  assert.equal(out.slr, 1.1);
+});
+
+test('rankResort falls back to the mean-temperature ratio when nothing snows', () => {
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0, 48), snowlmt: flat(1000, 48), '2t': flat(-4, 48) }, 48),
+  });
+  assert.equal(out.snow48Cm, 0);
+  assert.equal(out.slr, ranking.slrForTemp(-4));
+});
+
+test('rankResort scores the snow targets against cm, not water', () => {
+  const cold = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0.5, 48), snowlmt: flat(600, 48), '2t': flat(-10, 48) }, 48),
+  });
+  const mild = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0.5, 48), snowlmt: flat(600, 48), '2t': flat(10, 48) }, 48),
+  });
+  const ratio = (row, key) => row.factors.contributions.filter((c) => c.key === key)[0].ratio;
+  // same water, colder air: 18 cm vs 8.4 cm against a 20 cm target
+  assert.equal(ratio(cold, 'snow24'), 0.9);
+  assert.equal(ratio(mild, 'snow24'), 0.42);
 });
 
 test('rankResort produces the four windows over the right horizons', () => {
