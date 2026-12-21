@@ -180,6 +180,9 @@
   /* drawn in real pixels and re-drawn on resize, so text never scales oddly;
      pan-y keeps vertical scrolling while a horizontal drag moves the tooltip */
   .chart-svg { display: block; max-width: 100%; touch-action: pan-y; }
+  /* wide invisible stroke so thin lines are easy to hover */
+  .c-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; }
+  .c-axis, .c-past, .c-midnight, .c-daymark, .c-zero, .c-mark, .c-cursor, .c-band { pointer-events: none; }
   .c-snow { fill: var(--accent); }
   .c-rain { fill: var(--warn); }
   .c-filled { opacity: .4; }

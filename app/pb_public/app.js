@@ -540,23 +540,32 @@ function tipRow(label, value, model) {
   ]);
 }
 
-/** The tooltip body for one hour: every value plus which model supplied it. */
-function chartTooltip(entry, index) {
+/** The tooltip body for one hour: only the series under the cursor, plus its model. */
+function chartTooltip(entry, index, series, cum) {
   const h = entry.hours;
   const box = el('div', { class: 'chart-tip-body' });
   box.appendChild(el('div', { class: 'tip-head', text: hourLabel(hourDate(entry.startMs, index)) }));
-  const snow = h.snow_cm[index];
-  const water = h.sf_mm[index];
-  const ratio = h.slr[index];
-  box.appendChild(tipRow('snow', snow === null || snow === undefined ? '—'
-    : fmt(snow, ' cm') + ' (' + fmt(water, ' mm') + ' × ' + fmt(ratio) + ')', modelAt(h, 'sf', index)));
-  box.appendChild(tipRow('rain', fmt(h.rain_mm[index], ' mm'), modelAt(h, 'rain', index)));
-  box.appendChild(tipRow('snow line', fmt(h.snowlmt_m[index], ' m'), modelAt(h, 'snowlmt', index)));
-  box.appendChild(tipRow('temp', fmt(h.t2m_c[index], ' °C'), modelAt(h, 't2m', index)));
-  box.appendChild(tipRow('gust', fmt(h.gust_ms[index], ' m/s'), modelAt(h, 'gust', index)));
-  if (h.ens && h.ens.p50_cm && index < h.ens.p50_cm.length && h.ens.p50_cm[index] !== null) {
-    box.appendChild(tipRow('ensemble', fmt(h.ens.p10_cm[index]) + '–' + fmt(h.ens.p90_cm[index], ' cm')
-      + ' (p50 ' + fmt(h.ens.p50_cm[index]) + ')', h.ens.model));
+  if (series === 'snow') {
+    const snow = h.snow_cm[index];
+    const water = h.sf_mm[index];
+    const ratio = h.slr[index];
+    box.appendChild(tipRow('snow', snow === null || snow === undefined ? '—'
+      : fmt(snow, ' cm') + ' (' + fmt(water, ' mm') + ' × ' + fmt(ratio) + ')', modelAt(h, 'sf', index)));
+  } else if (series === 'rain') {
+    box.appendChild(tipRow('rain', fmt(h.rain_mm[index], ' mm'), modelAt(h, 'rain', index)));
+  } else if (series === 'cum') {
+    box.appendChild(tipRow('cumulative', fmt(cum ? cum[index] : null, ' cm'), modelAt(h, 'sf', index)));
+  } else if (series === 'ens') {
+    if (h.ens && h.ens.p50_cm && index < h.ens.p50_cm.length && h.ens.p50_cm[index] !== null) {
+      box.appendChild(tipRow('ensemble', fmt(h.ens.p10_cm[index]) + '–' + fmt(h.ens.p90_cm[index], ' cm')
+        + ' (p50 ' + fmt(h.ens.p50_cm[index]) + ')', h.ens.model));
+    }
+  } else if (series === 'snowlmt') {
+    box.appendChild(tipRow('snow line', fmt(h.snowlmt_m[index], ' m'), modelAt(h, 'snowlmt', index)));
+  } else if (series === 'temp') {
+    box.appendChild(tipRow('temp', fmt(h.t2m_c[index], ' °C'), modelAt(h, 't2m', index)));
+  } else if (series === 'gust') {
+    box.appendChild(tipRow('gust', fmt(h.gust_ms[index], ' m/s'), modelAt(h, 'gust', index)));
   }
   return box;
 }
@@ -621,6 +630,27 @@ function buildChart(entry, row, width) {
 
   // --- panel 1: snow and rain bars, cumulative line, ensemble band ---
   const barMax = maxOf([h.snow_cm, h.rain_mm], 1);
+  const cum = runningTotal(h.snow_cm);
+  const band = h.ens && h.ens.p90_cm ? h.ens : null;
+  const cumMax = Math.max(1, maxOf([cum, band ? band.p90_cm : null], 0));
+  const cumY = (v) => scale(v, 0, cumMax, snowTop, snowBottom);
+  let bandUpper = '';
+  let bandLower = '';
+  let bandN = 0;
+  let p50Path = '';
+  if (band) {
+    for (let i = 0; i < band.p90_cm.length && i < CHART_HOURS; i++) {
+      if (band.p90_cm[i] === null || band.p10_cm[i] === null) break;
+      bandUpper += (bandN ? 'L' : 'M') + mid(i).toFixed(1) + ' ' + cumY(band.p90_cm[i]).toFixed(1) + ' ';
+      bandLower = 'L' + mid(i).toFixed(1) + ' ' + cumY(band.p10_cm[i]).toFixed(1) + ' ' + bandLower;
+      bandN++;
+    }
+    if (bandN > 1) p50Path = linePath(band.p50_cm.slice(0, bandN), mid, cumY);
+  }
+  const cumPath = linePath(cum, mid, cumY);
+  // Hit paths go under the bars so a bar under the cursor wins over a nearby line.
+  svg.appendChild(svgEl('path', { class: 'c-hit', d: cumPath, 'data-series': 'cum' }));
+  if (p50Path) svg.appendChild(svgEl('path', { class: 'c-hit', d: p50Path, 'data-series': 'ens' }));
   for (let i = 0; i < CHART_HOURS; i++) {
     const snow = h.snow_cm[i];
     const rain = h.rain_mm[i];
@@ -630,6 +660,7 @@ function buildChart(entry, row, width) {
       svg.appendChild(svgEl('rect', {
         class: 'c-snow' + ((h.filled || {}).sf && h.filled.sf[i] ? ' c-filled' : ''),
         x: left(i), y: top, width: half, height: Math.max(0.5, snowBottom - top),
+        'data-series': 'snow',
       }));
     }
     if (rain !== null && rain !== undefined && rain > 0) {
@@ -637,29 +668,15 @@ function buildChart(entry, row, width) {
       svg.appendChild(svgEl('rect', {
         class: 'c-rain' + ((h.filled || {}).rain && h.filled.rain[i] ? ' c-filled' : ''),
         x: left(i) + barW / 2, y: top, width: half, height: Math.max(0.5, snowBottom - top),
+        'data-series': 'rain',
       }));
     }
   }
-  const cum = runningTotal(h.snow_cm);
-  const band = h.ens && h.ens.p90_cm ? h.ens : null;
-  const cumMax = Math.max(1, maxOf([cum, band ? band.p90_cm : null], 0));
-  const cumY = (v) => scale(v, 0, cumMax, snowTop, snowBottom);
-  if (band) {
-    let upper = '';
-    let lower = '';
-    let n = 0;
-    for (let i = 0; i < band.p90_cm.length && i < CHART_HOURS; i++) {
-      if (band.p90_cm[i] === null || band.p10_cm[i] === null) break;
-      upper += (n ? 'L' : 'M') + mid(i).toFixed(1) + ' ' + cumY(band.p90_cm[i]).toFixed(1) + ' ';
-      lower = 'L' + mid(i).toFixed(1) + ' ' + cumY(band.p10_cm[i]).toFixed(1) + ' ' + lower;
-      n++;
-    }
-    if (n > 1) {
-      svg.appendChild(svgEl('path', { class: 'c-band', d: upper + lower + 'Z' }));
-      svg.appendChild(svgEl('path', { class: 'c-p50', d: linePath(band.p50_cm.slice(0, n), mid, cumY) }));
-    }
+  if (band && bandN > 1) {
+    svg.appendChild(svgEl('path', { class: 'c-band', d: bandUpper + bandLower + 'Z' }));
+    svg.appendChild(svgEl('path', { class: 'c-p50', d: p50Path, 'data-series': 'ens' }));
   }
-  svg.appendChild(svgEl('path', { class: 'c-cum', d: linePath(cum, mid, cumY) }));
+  svg.appendChild(svgEl('path', { class: 'c-cum', d: cumPath, 'data-series': 'cum' }));
   svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: snowTop + 8, text: fmt(barMax) }));
   svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: snowBottom, text: 'cm/h' }));
   svg.appendChild(svgEl('text', {
@@ -691,7 +708,9 @@ function buildChart(entry, row, width) {
         text: label,
       }));
     });
-    svg.appendChild(svgEl('path', { class: 'c-snowlmt', d: linePath(h.snowlmt_m, mid, yFor) }));
+    const snowlmtPath = linePath(h.snowlmt_m, mid, yFor);
+    svg.appendChild(svgEl('path', { class: 'c-hit', d: snowlmtPath, 'data-series': 'snowlmt' }));
+    svg.appendChild(svgEl('path', { class: 'c-snowlmt', d: snowlmtPath, 'data-series': 'snowlmt' }));
     svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: lineTop + 8, text: Math.round(hi) }));
     svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: lineBottom, text: 'm' }));
   } else {
@@ -708,11 +727,13 @@ function buildChart(entry, row, width) {
     class: 'c-zero', x1: CHART_PAD.l, x2: W - CHART_PAD.r, y1: tempY(0), y2: tempY(0),
   }));
   svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: tempY(0) + 3, text: '0°' }));
-  svg.appendChild(svgEl('path', { class: 'c-temp', d: linePath(h.t2m_c, mid, tempY) }));
+  const tempPath = linePath(h.t2m_c, mid, tempY);
   const gustMax = Math.max(1, maxOf([h.gust_ms], 0));
-  svg.appendChild(svgEl('path', {
-    class: 'c-gust', d: linePath(h.gust_ms, mid, (v) => scale(v, 0, gustMax, tempTop, tempBottom)),
-  }));
+  const gustPath = linePath(h.gust_ms, mid, (v) => scale(v, 0, gustMax, tempTop, tempBottom));
+  svg.appendChild(svgEl('path', { class: 'c-hit', d: tempPath, 'data-series': 'temp' }));
+  svg.appendChild(svgEl('path', { class: 'c-hit', d: gustPath, 'data-series': 'gust' }));
+  svg.appendChild(svgEl('path', { class: 'c-temp', d: tempPath, 'data-series': 'temp' }));
+  svg.appendChild(svgEl('path', { class: 'c-gust', d: gustPath, 'data-series': 'gust' }));
   svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: tempTop + 8, text: tHi + '°' }));
   svg.appendChild(svgEl('text', {
     class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: tempTop + 8, text: fmt(gustMax, ' m/s'),
@@ -731,13 +752,21 @@ function buildChart(entry, row, width) {
     const x = clientX - box.left - CHART_PAD.l;
     return Math.max(0, Math.min(CHART_HOURS - 1, Math.floor(x / barW)));
   };
-  const show = (clientX) => {
+  // Which mark is actually under the pointer? Only that series gets a tooltip.
+  const seriesAt = (clientX, clientY) => {
+    const node = document.elementFromPoint(clientX, clientY);
+    const mark = node && node.closest ? node.closest('[data-series]') : null;
+    return mark ? mark.getAttribute('data-series') : null;
+  };
+  const show = (clientX, clientY) => {
+    const series = seriesAt(clientX, clientY);
+    if (!series) { hide(); return; }
     const i = indexAt(clientX);
     cursor.setAttribute('x1', mid(i));
     cursor.setAttribute('x2', mid(i));
     cursor.removeAttribute('hidden');
     tip.textContent = '';
-    tip.appendChild(chartTooltip(entry, i));
+    tip.appendChild(chartTooltip(entry, i, series, cum));
     tip.hidden = false;
     const tipW = tip.offsetWidth || 180;
     tip.style.left = Math.max(0, Math.min(W - tipW, mid(i) - tipW / 2)) + 'px';
@@ -749,10 +778,10 @@ function buildChart(entry, row, width) {
   let dragging = false;
   svg.addEventListener('pointerdown', (event) => {
     dragging = true;
-    show(event.clientX);
+    show(event.clientX, event.clientY);
   });
   svg.addEventListener('pointermove', (event) => {
-    if (event.pointerType === 'mouse' || dragging) show(event.clientX);
+    if (event.pointerType === 'mouse' || dragging) show(event.clientX, event.clientY);
   });
   svg.addEventListener('pointerup', () => { dragging = false; });
   svg.addEventListener('pointercancel', () => { dragging = false; hide(); });
