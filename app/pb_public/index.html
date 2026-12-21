@@ -252,12 +252,13 @@
       <div class="tip">
         <p><strong>What this is.</strong> A ranked shortlist of Alpine resorts for powder snow.
         The list covers the whole Alps; distance is not scored (see the footer).</p>
-        <p><strong>Data.</strong> GeoSphere Austria Dataset API (CC BY 4.0):
-        <code>nwp-v2-1h-1km</code> deterministic forecast and
-        <code>ensemble-v2-1h-1km</code> percentiles, fetched once per forecast run by an
-        hourly collector and stored in PocketBase. No live API call happens on page render.</p>
+        <p><strong>Data.</strong> Open-Meteo forecast API (CC BY 4.0), national model per
+        country: GeoSphere Austria C-LAEF (AT), MeteoSwiss ICON-CH1/CH2 (CH, LI), Météo-France
+        AROME/ARPEGE (FR), ItaliaMeteo ICON-2I (IT), DWD ICON (DE, and any hour the national
+        model does not cover). Spread: DWD ICON-D2-EPS for every country. Fetched about every 3 h
+        and stored in PocketBase. No live API call happens on page render.</p>
         <p><strong>Score (0–100).</strong> Weighted sum of four factors, all shown per row under
-        "why this rank": fresh snow next 24 h (38%), next 48 h (29%), resort base above the
+        "why this rank": fresh snow next day (38%), next 2 days (29%), resort base above the
         snow line (24%), ensemble agreement (9%). No black-box terms.</p>
         <p><strong>Snow depth.</strong> Water equivalent (mm) × SLR (snow-to-liquid ratio, cm
         snow per mm water, 0.7–1.5 from temperature). The SLR used is shown per row.</p>
@@ -271,12 +272,14 @@
     <details class="info" id="run-help">
       <summary aria-label="what the timestamps mean" title="what the timestamps mean">i</summary>
       <div class="tip">
-        <p><strong>forecast run</strong> — model initialisation time of the GeoSphere forecast
-        this data came from (issued in UTC, shown in your local time).</p>
+        <p><strong>forecast run</strong> — initialisation time of the oldest national model run
+        behind any row (issued in UTC, shown in your local time). Each row's own run time is in
+        "why this rank".</p>
         <p><strong>refreshed</strong> — when our collector finished fetching that run, computing
         the rankings and saving them.</p>
-        <p class="meta">Tick runs hourly; when GeoSphere has not issued a newer run, the
-        collector reuses the previous one.</p>
+        <p class="meta">The collector fetches about every 3 h to stay inside the Open-Meteo
+        free quota; a failed fetch is retried the next hour and the page keeps the last good
+        run meanwhile.</p>
       </div>
     </details>
   </header>
@@ -304,23 +307,29 @@
       <label class="meta" for="sort">sort</label>
       <select id="sort">
         <option value="score">score</option>
-        <option value="snow24_cm">next 24 h</option>
-        <option value="snow48_cm">next 48 h</option>
-        <option value="p90_cm">p90 48 h</option>
+        <option value="snow24_cm">next day</option>
+        <option value="snow48_cm">next 2 days</option>
+        <option value="snow_full_cm">next 3 days</option>
+        <option value="p90_cm">best case, 2 days</option>
       </select>
       <details class="info">
         <summary aria-label="what the sort options mean" title="what the sort options mean">i</summary>
         <div class="tip">
           <p><strong>Sort options</strong> — all descending:</p>
           <ul>
-            <li><strong>score</strong> — weighted score from 0 to 100: fresh snow next 24 h
-            (38%), next 48 h (29%), base above snow line (24%), ensemble agreement (9%).
+            <li><strong>score</strong> — weighted score from 0 to 100: fresh snow next day
+            (38%), next 2 days (29%), base above snow line (24%), ensemble agreement (9%).
             Weights are renormalised from 1.0 to 100; no access or drive factor. Open
             “why this rank” on a row for each term.</li>
-            <li><strong>next 24 h</strong> — deterministic fresh snow over the next 24 hourly steps, cm.</li>
-            <li><strong>next 48 h</strong> — deterministic fresh snow over the next 48 h, cm.</li>
-            <li><strong>p90 48 h</strong> — upper bound of the ensemble's 48 h range: the optimistic
-            scenario, useful to spot where the upside is but agreement is poor.</li>
+            <li><strong>next day</strong> — deterministic fresh snow over the next 24 hourly steps, cm.</li>
+            <li><strong>next 2 days</strong> — deterministic fresh snow over the next 48 hourly steps, cm.</li>
+            <li><strong>next 3 days</strong> — deterministic fresh snow over the next 72 hourly steps, cm.
+            Not part of the score: day 3 is the least reliable, and hours past the national model
+            horizon come from DWD ICON.</li>
+            <li><strong>best case, 2 days</strong> — ensemble p90 of the 2-day total: only 1 in 10
+            ensemble members shows more. Useful to spot where a big dump is possible even if the
+            main forecast is modest. From DWD ICON-D2-EPS, which can read lower than the main
+            forecast on high terrain.</li>
           </ul>
           <p class="meta">Click "why this rank" on a row for its factor breakdown.</p>
         </div>
@@ -362,14 +371,15 @@
   </div>
   <ol class="list" id="list"></ol>
   <footer>
-    Forecast: GeoSphere Austria Dataset API, <code>nwp-v2-1h-1km</code> + <code>ensemble-v2-1h-1km</code>
-    (CC BY 4.0). Snow depth = water equivalent × SLR, shown per row. Snow line is the model's
+    Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a> (CC BY 4.0) from
+    GeoSphere Austria, MeteoSwiss, Météo-France, Agenzia ItaliaMeteo and DWD; values are
+    model output, interpolated by Open-Meteo, not measurements. Snow depth = water equivalent × SLR, shown per row. Snow line is the model's
     melt level, not a resort measurement. Coordinates are unverified. Drive times are not
-    estimated: the ranking has no access factor. New snow windows are next 24 h, next 48 h and
-    the full run (up to 61 h); spread is the ensemble p10–p90 over 48 h. Click any
+    estimated: the ranking has no access factor. New snow windows are next day, next 2 days and
+    next 3 days; spread is the ensemble p10–p90 over 2 days. Click any
     <span aria-hidden="true" style="font-style:italic;font-weight:600">i</span> for details.
   </footer>
 </main>
-<script src="app.js?v=21"></script>
+<script src="app.js?v=27"></script>
 </body>
 </html>

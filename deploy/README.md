@@ -90,7 +90,7 @@ curl -s -X POST https://example.com/snow-alert/api/snow/refresh -H "Authorizatio
 
 ## Caveats
 
-- The hourly refresh (`cronAdd` in `pb_hooks/main.pb.js`) runs inside the systemd service;
+- The hourly refresh tick (`cronAdd` in `pb_hooks/main.pb.js`) runs inside the systemd service;
   there is no separate timer. Do not scale this unit to more than one instance — two
   PocketBase processes would share one SQLite file.
 - `pb_data/` holds the only state. Back it up (dashboard backup or copying `pb_data/` while

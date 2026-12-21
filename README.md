@@ -1,7 +1,7 @@
 # Snow Alert
 
 Ranks Alpine ski resorts by forecast powder snow and explains every score. One
-PocketBase binary: an hourly refresh fetches the GeoSphere Austria forecast, scores each
+PocketBase binary: a refresh about every 3 h fetches the Open-Meteo forecast (national model per country), scores each
 resort, stores the run in SQLite and serves a static ranked list. No build step, no Node
 process, no separate database.
 
@@ -15,7 +15,7 @@ app/                      the application
   pb_migrations/1797292800_init_snow_alert.js
                           one migration: skipasses, resorts, runs, rankings + seed data
   pb_hooks/main.pb.js     cron (5 * * * *) + GET /api/snow/latest + POST /api/snow/refresh
-  pb_hooks/lib/           collector, geosphere client, ranking, seed catalogues
+  pb_hooks/lib/           collector, Open-Meteo client, ranking, seed catalogues
   pb_public/              index.html + app.js, mobile-first, no build
   test/                   node --test over the pure modules, offline
   README.md               app details, factors, caveats
@@ -43,6 +43,12 @@ dashboard. First start applies the single migration, which creates `skipasses`, 
 Trigger a refresh by hand (or wait for the hourly cron):
 
 ```bash
+cd app && make refresh     # PB_URL, PB_EMAIL, PB_PASSWORD, FORCE=0 override the defaults
+```
+
+Or with curl:
+
+```bash
 TOKEN=$(curl -s -X POST http://localhost:8090/api/collections/_superusers/auth-with-password \
   -H 'Content-Type: application/json' \
   -d '{"identity":"admin@example.com","password":"changeme123"}' | jq -r .token)
@@ -50,10 +56,11 @@ TOKEN=$(curl -s -X POST http://localhost:8090/api/collections/_superusers/auth-w
 curl -s -X POST http://localhost:8090/api/snow/refresh -H "Authorization: $TOKEN" | jq
 ```
 
-`POST /api/snow/refresh` takes `?force=0` to keep the `reference_time` dedupe (the cron
+`POST /api/snow/refresh` takes `?force=0` to keep the 150 min minimum interval (the cron
 path). `GET /api/snow/latest` returns the newest successful run plus its rankings, no auth
-needed. The cron tick is `5 * * * *`; two ticks in three exit early because GeoSphere
-issues a new NWP run every 3 h.
+needed. The cron ticks hourly (`5 * * * *`) but only fetches when the last successful run is 150+
+min old: each run costs ~348 Open-Meteo calls (174 resorts x forecast + ensemble), so ~8
+runs/day stay inside the 10k/day free quota, and a failed run is retried the next hour.
 
 ## Deploy
 
@@ -88,9 +95,11 @@ Operational rules:
 
 ## Data and scoring
 
-- Forecast: GeoSphere Austria Dataset API, `nwp-v2-1h-1km` (new snow, snow line,
-  temperature, wind) + `ensemble-v2-1h-1km` (p10/p50/p90 spread), CC BY 4.0 — attribution
-  "GeoSphere Austria" is required and shown in the page footer.
+- Forecast: Open-Meteo API, free tier (non-commercial only). National model per country:
+  GeoSphere C-LAEF (AT), MeteoSwiss ICON-CH1/CH2 (CH, LI), Météo-France AROME/ARPEGE (FR),
+  ItaliaMeteo ICON-2I (IT), DWD ICON (DE and gap filling). Spread: DWD ICON-D2-EPS for all.
+  Data CC BY 4.0 — attribution to Open-Meteo and the national services is shown in the
+  page footer. Details in `app/README.md`.
 - Scoring: four new-snow windows, temperature-adjusted SLR (about 1.0 cm/mm, always
   displayed), snow line against resort base, confidence label, explainable weighted
   factors. No black-box score; "why this rank" shows the sum. There is no drive-time
@@ -101,16 +110,17 @@ Operational rules:
   (seed rows are never overwritten).
 - Ski passes: 13 multi-resort passes, membership from official pass pages for season
   2026/27, tied to the catalogue by slug. Caveats live in `pb_hooks/lib/skipasses.js`.
-- Not in v1: observed snowfall since the last run (INCA), nowcast, snow depth on the
-  ground (SNOWGRID), avalanche danger, lifts, webcams — each needs its own adapter.
+- Not in v1: observed snowfall, nowcast, snow depth on the ground, avalanche danger,
+  lifts, webcams — each needs its own adapter.
 
 ## Caveats
 
 - The 174-row catalogue is unreviewed; some domains share one 1 km grid point.
-- GeoSphere NWP v2 is tuned for Austria. Non-AT values are returned but their
-  verification quality is unknown, so cross-border ordering is a hint, not proof.
+- Each country uses a different national model, so cross-border ordering mixes model
+  biases; treat it as a hint, not proof. France has no model snow line; it comes from DWD
+  ICON.
 - `sf` is water equivalent; conversions depend on the displayed SLR.
-- Forecast mode is prerelease. A payload shape change throws instead of silently ranking
-  zeros — check `runs.errors` when a run goes red.
+- An Open-Meteo error or shape change drops that model's resorts from the run instead of
+  ranking zeros — check `runs.errors`.
 
 See `app/README.md` for module-level detail and `deploy/README.md` for server setup.

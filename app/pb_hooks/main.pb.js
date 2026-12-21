@@ -3,8 +3,9 @@
 // Wiring only. Logic lives in pb_hooks/lib/*.js so it can be required per handler
 // (PocketBase serialises each handler into its own isolated context).
 
-// Hourly refresh, five minutes past the hour. New NWP v2 run every 3 h, so two ticks in
-// three exit via the reference_time dedupe (D4). Trigger it by hand from
+// Tick hourly at five past. The collector only fetches when the last successful run is
+// 150+ min old, so successful runs land every ~3 h (~2.8k of the 10k/day free Open-Meteo
+// calls) and a failed one is retried on the next tick. Trigger it by hand from
 // Dashboard > Settings > Crons, or POST /api/snow/refresh as a superuser.
 cronAdd('refresh', '5 * * * *', () => {
   const collector = require(`${__hooks}/lib/collector.js`);
@@ -37,7 +38,7 @@ routerAdd('GET', '/api/snow/latest', (e) => {
 
 routerAdd('POST', '/api/snow/refresh', (e) => {
   const collector = require(`${__hooks}/lib/collector.js`);
-  // ?force=0 leaves the reference_time dedupe in place, for testing the cron path by hand
+  // ?force=0 keeps the minimum-interval guard, for testing the cron path by hand
   const force = e.request.url.query().get('force') !== '0';
   try {
     const result = collector.run($app, { trigger: 'manual', force: force });

@@ -9,7 +9,7 @@
 // Collections:
 //   skipasses: multi-resort pass list, seeded from pb_hooks/lib/skipasses.js.
 //   resorts:   Alpine catalogue, seeded from pb_hooks/lib/resorts.js, linked to passes.
-//   runs:      one row per hourly refresh, including skipped and failed ones.
+//   runs:      one row per refresh, including skipped and failed ones.
 //   rankings:  one row per resort per run, carrying the full factor breakdown and the
 //              denormalised country/passes fields the list page filters on.
 

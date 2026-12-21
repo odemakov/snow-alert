@@ -41,7 +41,7 @@ const FLAGS = {
   ] },
 };
 const SVG_NS = 'http://www.w3.org/2000/svg';
-const SORTS = ['score', 'snow24_cm', 'snow48_cm', 'p90_cm'];
+const SORTS = ['score', 'snow24_cm', 'snow48_cm', 'snow_full_cm', 'p90_cm'];
 const state = { rows: [], sort: 'score', query: '', countries: [], passes: [], skipasses: [], run: null };
 
 // Filters live in the query string so a filtered list can be shared as a link.
@@ -319,30 +319,27 @@ function render() {
     const missing = factors.missing || {};
 
     const numbers = el('div', { class: 'numbers' }, [
-      el('span', { text: '24 h ' + fmt(row.snow24_cm, ' cm'), title: 'fresh snow over the next 24 hourly steps' }),
-      el('span', { text: '48 h ' + fmt(row.snow48_cm, ' cm'), title: 'fresh snow over the next 48 h' }),
-      el('span', { text: 'full run ' + fmt(row.snow_full_cm, ' cm'), title: 'fresh snow over the whole forecast run, up to 61 h' }),
-      el('span', {
-        text: row.p50_cm === null || row.p50_cm === undefined
-          ? 'spread n/a'
-          : 'p10–p90 ' + fmt(row.p10_cm) + '–' + fmt(row.p90_cm) + ' cm',
-        title: 'ensemble spread for the next 48 h (p10 to p90); median p50 is not shown in the short line',
-      }),
+      el('span', { title: 'fresh snow over the next 1 / 2 / 3 days (24 / 48 / 72 hourly steps)' }, [
+        document.createTextNode('Next: 1 day: '),
+        el('b', { text: fmt(row.snow24_cm, ' cm') }),
+        document.createTextNode(', 2 days: '),
+        el('b', { text: fmt(row.snow48_cm, ' cm') }),
+        document.createTextNode(', 3 days: '),
+        el('b', { text: fmt(row.snow_full_cm, ' cm') }),
+      ]),
       el('span', {
         text: row.snowline_m === null || row.snowline_m === undefined
           ? 'snow line n/a'
           : 'snow line ' + fmt(row.snowline_m, ' m') + ' vs base ' + fmt(line.baseM, ' m'),
-        title: 'mean modelled snow line over 48 h vs resort base altitude',
+        title: 'mean modelled snow line over 2 days vs resort base altitude',
       }),
       el('span', { text: 'slr ' + fmt(row.slr), title: 'snow-to-liquid ratio used: cm snow per mm water' }),
       infoEl([
-        el('p', { text: 'New-snow numbers come from the deterministic nwp-v2 forecast (sf, water equivalent × SLR).' }),
+        el('p', { text: 'New-snow numbers come from the deterministic Open-Meteo forecast of the national model for the resort country (snowfall water equivalent × SLR).' }),
         el('ul', {}, [
-          el('li', { text: '24 h / 48 h — fresh snow summed over the next 24 / 48 hourly steps.' }),
-          el('li', { text: 'full run — sum over the whole horizon, up to 61 h (not 72 h: that is where the data stops).' }),
-          el('li', { text: 'p10–p90 — ensemble range for the next 48 h from ensemble-v2; a wide band means low confidence.' }),
-          el('li', { text: 'snow line vs base — mean modelled snow line over 48 h against the resort base altitude. Base ≈ line is marginal; 200 m above gets full credit, 400 m below gets none.' }),
-          el('li', { text: 'slr — snow-to-liquid ratio, cm snow per mm water, derived from the 24 h mean temperature and clamped to 0.7–1.5.' }),
+          el('li', { text: 'Next 1 / 2 / 3 days — fresh snow summed over the next 24 / 48 / 72 hourly steps; hours past the national model horizon come from DWD ICON.' }),
+          el('li', { text: 'snow line vs base — mean modelled snow line over 2 days against the resort base altitude. Base ≈ line is marginal; 200 m above gets full credit, 400 m below gets none.' }),
+          el('li', { text: 'slr — snow-to-liquid ratio, cm snow per mm water, derived from the mean temperature over the next day and clamped to 0.7–1.5.' }),
         ]),
       ], 'what these numbers mean'),
     ]);
@@ -353,7 +350,7 @@ function render() {
       title: 'agreement between deterministic forecast and ensemble spread',
     });
     const confHelp = infoEl([
-      el('p', { text: 'Confidence compares the 48 h ensemble spread (p10–p90) with the median p50: tight spread around a real number scores high, wide spread scores low. Any missing hourly steps pull it down.' }),
+      el('p', { text: 'Confidence compares the 2-day ensemble spread (p10–p90) with the median p50: tight spread around a real number scores high, wide spread scores low. Any missing hourly steps pull it down.' }),
       el('ul', {}, [
         el('li', { text: 'high confidence — spread is narrow relative to p50.' }),
         el('li', { text: 'medium confidence — moderate spread.' }),
@@ -393,7 +390,13 @@ function render() {
 
     const notes = [];
     if (missing.ensemble) notes.push('ensemble: ' + missing.ensemble);
-    if (missing.forecastSteps48h) notes.push(missing.forecastSteps48h + ' missing 48 h step(s)');
+    if (missing.forecastSteps48h) notes.push(missing.forecastSteps48h + ' missing hourly step(s) in 2 days');
+    const source = factors.source;
+    if (source && source.model) {
+      const filled = source.filledFromFallback || {};
+      const filledText = Object.keys(filled).filter((k) => filled[k] > 0).map((k) => k + ' ' + filled[k] + ' h').join(', ');
+      notes.push('model ' + source.model + (filledText ? ' (from ' + source.fallback + ': ' + filledText + ')' : ''));
+    }
 
     const details = el('details', {}, [
       el('summary', { text: 'why this rank' }),

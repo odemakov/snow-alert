@@ -1,12 +1,14 @@
-// One hourly refresh: fetch GeoSphere, rank every resort, persist a run + its rankings.
+// One refresh: fetch Open-Meteo, rank every resort, persist a run + its rankings.
 // Called from main.pb.js (cron + manual route). $app is passed in, never read as a global,
 // so the module can be smoke-tested outside PocketBase.
-// Decisions implemented here: D2 (windows), D4 (dedupe by reference_time), D6 (degrade loudly).
+// Decisions implemented here: D2 (windows), D6 (degrade loudly). D4 is now a minimum
+// interval since the last *successful* run: Open-Meteo returns no run id, and the free tier
+// counts every location, so the guard is what keeps the quota in check.
 
-const NWP = 'nwp-v2-1h-1km';
-const ENSEMBLE = 'ensemble-v2-1h-1km';
-const NWP_PARAMS = ['sf', 'snowlmt', '2t', '10fg'];
-const ENSEMBLE_PARAMS = ['sf_p10', 'sf_p50', 'sf_p90'];
+// Each run costs ~2 calls per resort (forecast + ensemble). The cron ticks hourly, but the
+// guard lets a successful run through only every ~3 h: 174 resorts x 8 runs/day is ~2.8k of
+// the 10k free daily calls. A failed run (e.g. Open-Meteo overloaded) is retried next tick.
+const MIN_INTERVAL_MINUTES = 150;
 const KEEP_RUNS = 48;
 
 function nowIso() {
@@ -81,7 +83,7 @@ function loadResorts(app) {
   return out;
 }
 
-/** Newest successful run, used for D4 dedupe. Returns null when there is none. */
+/** Newest successful run, used for the minimum-interval guard. Returns null when there is none. */
 function latestRun(app) {
   const records = app.findRecordsByFilter('runs', 'status = "ok"', '-finished_at', 1, 0);
   return records.length ? records[0] : null;
@@ -131,12 +133,51 @@ function saveRanking(app, runId, resortRecord, row) {
   app.save(rec);
 }
 
+function errorMessage(e) {
+  return String(e && e.message ? e.message : e);
+}
+
+/** Resorts grouped by the Open-Meteo model of their country, in first-seen order. */
+function groupByModel(resorts, modelFor) {
+  const groups = [];
+  const byModel = {};
+  for (let i = 0; i < resorts.length; i++) {
+    const cfg = modelFor(resorts[i].country);
+    if (!byModel[cfg.model]) {
+      byModel[cfg.model] = { config: cfg, resorts: [] };
+      groups.push(byModel[cfg.model]);
+    }
+    byModel[cfg.model].resorts.push(resorts[i]);
+  }
+  return groups;
+}
+
+function summariseMissing(model, slugs, total) {
+  const shown = slugs.slice(0, 5).join(', ') + (slugs.length > 5 ? ', +' + (slugs.length - 5) + ' more' : '');
+  return { source: model, code: 'no_series', message: slugs.length + '/' + total + ' resorts without forecast: ' + shown };
+}
+
+/** PocketBase date string ("2026-12-21 14:00:00.000Z") -> minutes since, or null. */
+function minutesSince(pbDate, nowMs) {
+  const t = new Date(String(pbDate || '').replace(' ', 'T')).getTime();
+  if (isNaN(t)) return null;
+  return (nowMs - t) / 60000;
+}
+
+function oldest(isoList) {
+  let out = null;
+  for (let i = 0; i < isoList.length; i++) {
+    if (isoList[i] && (out === null || isoList[i] < out)) out = isoList[i];
+  }
+  return out;
+}
+
 /**
  * @param {object} app  PocketBase app instance ($app)
  * @param {{trigger?: string, http?: object, log?: Function, force?: boolean}} opts
  */
 function run(app, opts) {
-  const geosphere = require(`${__hooks}/lib/geosphere.js`);
+  const om = require(`${__hooks}/lib/openmeteo.js`);
   const ranking = require(`${__hooks}/lib/ranking.js`);
   const seed = require(`${__hooks}/lib/resorts.js`).all();
 
@@ -150,101 +191,141 @@ function run(app, opts) {
   if (!resorts.length) throw new Error('no enabled resorts — seed or enable some in the resorts collection');
 
   const previous = latestRun(app);
-  const points = [];
-  for (let i = 0; i < resorts.length; i++) points.push({ lat: resorts[i].lat, lon: resorts[i].lon });
-
-  const nwp = geosphere.fetchTimeseries(http, {
-    resourceId: NWP,
-    mode: 'forecast',
-    parameters: NWP_PARAMS,
-    points: points,
-  }, { log: log });
-
-  if (!nwp.referenceTime) throw new Error('forecast payload carried no reference_time');
-
-  if (!options.force && previous && previous.getString('reference_time') === nwp.referenceTime) {
-    log('skipped: run ' + nwp.referenceTime + ' already stored');
+  const since = previous ? minutesSince(previous.get('finished_at'), Date.now()) : null;
+  if (!options.force && since !== null && since < MIN_INTERVAL_MINUTES) {
+    log('skipped: last run ' + Math.round(since) + ' min ago, minimum ' + MIN_INTERVAL_MINUTES);
     saveRun(app, {
       triggered_by: options.trigger || 'cron',
       started_at: startedAt,
       finished_at: nowIso(),
-      reference_time: nwp.referenceTime,
+      reference_time: previous.getString('reference_time'),
       status: 'skipped',
       resorts_total: resorts.length,
       resorts_ranked: 0,
-      errors: [{ code: 'duplicate', message: 'newest stored run already covers this reference_time' }],
+      errors: [{ code: 'too_soon', message: 'last ok run ' + Math.round(since) + ' min ago (minimum ' + MIN_INTERVAL_MINUTES + ')' }],
     });
-    return { status: 'skipped', referenceTime: nwp.referenceTime };
+    return { status: 'skipped', minutesSinceLast: Math.round(since) };
   }
 
-  // Ensemble is optional: a missing or failed ensemble run must not block the list (D6).
+  const errorList = [];
+  const groups = groupByModel(resorts, om.modelFor);
+  // PocketBase JSVM has a global sleep(ms); tests inject their own.
+  const pause = options.sleep || (typeof sleep === 'function' ? sleep : null);
+  const fetchOpts = { log: log, sleep: pause };
+
+  // Run times: static metadata, free. A miss only blanks the stale flag for that model.
+  const initTimes = {};
+  const domains = [om.ENSEMBLE.metaDomain];
+  for (let g = 0; g < groups.length; g++) domains.push(groups[g].config.metaDomain);
+  for (let d = 0; d < domains.length; d++) {
+    if (initTimes[domains[d]] !== undefined) continue;
+    const meta = om.fetchInitTime(http, domains[d], { log: log, sleep: pause, retryDelaysMs: [2000] });
+    initTimes[domains[d]] = meta.initTime;
+    if (meta.error) errorList.push({ source: 'meta', code: meta.error.code, message: meta.error.message });
+  }
+
+  // Deterministic forecast, one request set per national model. A failed model costs its
+  // own resorts, never the whole list (D6).
+  const forecast = {};
+  let weight = 0;
+  let values = 0;
+  for (let g = 0; g < groups.length; g++) {
+    const cfg = groups[g].config;
+    const points = [];
+    for (let i = 0; i < groups[g].resorts.length; i++) {
+      points.push({ lat: groups[g].resorts[i].lat, lon: groups[g].resorts[i].lon });
+    }
+    try {
+      const res = om.fetchForecast(http, { points: points, model: cfg.model, fallback: om.FALLBACK.model }, fetchOpts);
+      const indexed = om.indexByCoord(res.series);
+      const keys = Object.keys(indexed);
+      for (let k = 0; k < keys.length; k++) forecast[keys[k]] = indexed[keys[k]];
+      weight += res.weight;
+      values += res.values;
+      for (let e = 0; e < res.errors.length; e++) {
+        errorList.push({ source: cfg.model, code: res.errors[e].code, message: res.errors[e].message });
+      }
+    } catch (e) {
+      errorList.push({ source: cfg.model, code: e.code || 'forecast_failed', message: errorMessage(e) });
+      log(cfg.model + ' failed: ' + errorMessage(e));
+    }
+  }
+
+  // Ensemble is optional: a missing or failed ensemble must not block the list (D6).
+  // Skipped when no forecast came back: nothing to rank, so do not spend 174 calls on it.
   let ensemble = null;
-  let ensembleReferenceTime = null;
-  let ensembleErrors = [];
-  try {
-    const res = geosphere.fetchTimeseries(http, {
-      resourceId: ENSEMBLE,
-      mode: 'forecast',
-      parameters: ENSEMBLE_PARAMS,
-      points: points,
-    }, { log: log });
-    ensemble = geosphere.indexByCoord(res.series);
-    ensembleReferenceTime = res.referenceTime;
-    ensembleErrors = res.errors;
-    if (ensembleErrors.length) log('ensemble partially unavailable: ' + ensembleErrors.length + ' chunk(s)');
-  } catch (e) {
-    ensembleErrors = [{ code: 'ensemble_failed', message: String(e && e.message ? e.message : e) }];
-    log('ensemble unavailable: ' + ensembleErrors[0].message);
+  if (Object.keys(forecast).length) {
+    try {
+      const all = [];
+      for (let i = 0; i < resorts.length; i++) all.push({ lat: resorts[i].lat, lon: resorts[i].lon });
+      const res = om.fetchEnsemble(http, { points: all, model: om.ENSEMBLE.model }, fetchOpts);
+      ensemble = om.indexByCoord(res.series);
+      weight += res.weight;
+      for (let e = 0; e < res.errors.length; e++) {
+        errorList.push({ source: om.ENSEMBLE.model + ' ensemble', code: res.errors[e].code, message: res.errors[e].message });
+      }
+    } catch (e) {
+      errorList.push({ source: om.ENSEMBLE.model + ' ensemble', code: e.code || 'ensemble_failed', message: errorMessage(e) });
+      log('ensemble unavailable: ' + errorMessage(e));
+    }
   }
 
-  const deterministic = geosphere.indexByCoord(nwp.series);
   const now = nowIso();
   const entries = [];
-  const failures = [];
-
-  for (let i = 0; i < resorts.length; i++) {
-    const resort = resorts[i];
-    const base = deterministic[coordKey({ lat: resort.lat, lon: resort.lon })];
-    if (!base) {
-      failures.push({ resort: resort.slug, code: 'no_series', message: 'no grid point returned' });
-      continue;
-    }
-    const ens = ensemble ? ensemble[coordKey({ lat: resort.lat, lon: resort.lon })] : null;
-    try {
-      entries.push({
-        resort: resort,
-        ranked: ranking.rankResort({
+  const usedRunTimes = [];
+  for (let g = 0; g < groups.length; g++) {
+    const cfg = groups[g].config;
+    const referenceTime = initTimes[cfg.metaDomain] || null;
+    const missing = [];
+    for (let i = 0; i < groups[g].resorts.length; i++) {
+      const resort = groups[g].resorts[i];
+      const key = coordKey({ lat: resort.lat, lon: resort.lon });
+      const base = forecast[key];
+      if (!base) {
+        missing.push(resort.slug);
+        continue;
+      }
+      const ens = ensemble ? ensemble[key] : null;
+      try {
+        const ranked = ranking.rankResort({
           resort: resort,
           forecast: base,
           ensemble: ens ? { params: ens.params } : null,
           nowIso: now,
-          referenceTime: nwp.referenceTime,
-        }),
-      });
-    } catch (e) {
-      failures.push({ resort: resort.slug, code: 'rank_failed', message: String(e && e.message ? e.message : e) });
+          referenceTime: referenceTime,
+        });
+        ranked.factors.source = {
+          model: cfg.model,
+          fallback: om.FALLBACK.model,
+          filledFromFallback: base.filledFromFallback,
+          gridPoint: base.gridPoint,
+          gridElevationM: base.elevationM,
+          ensemble: ens ? om.ENSEMBLE.model + ' (' + ens.members + ' members)' : null,
+        };
+        entries.push({ resort: resort, ranked: ranked });
+        if (referenceTime) usedRunTimes.push(referenceTime);
+      } catch (e) {
+        errorList.push({ source: 'ranking', code: 'rank_failed', message: resort.slug + ': ' + errorMessage(e) });
+      }
     }
+    // One line per model, not one per resort: the cause is already logged above.
+    if (missing.length) errorList.push(summariseMissing(cfg.model, missing, groups[g].resorts.length));
   }
 
   entries.sort(function (a, b) { return b.ranked.score - a.ranked.score; });
-  const rows = [];
-  for (let i = 0; i < entries.length; i++) rows.push(entries[i].ranked);
 
-  const errorList = [];
-  for (let i = 0; i < nwp.errors.length; i++) errorList.push({ source: NWP, code: nwp.errors[i].code, message: nwp.errors[i].message });
-  for (let i = 0; i < ensembleErrors.length; i++) errorList.push({ source: ENSEMBLE, code: ensembleErrors[i].code, message: ensembleErrors[i].message });
-  for (let i = 0; i < failures.length; i++) errorList.push({ source: 'ranking', code: failures[i].code, message: failures[i].resort + ': ' + failures[i].message });
-
+  // Oldest model run behind any row: every row is at least this fresh.
+  const referenceTime = oldest(usedRunTimes);
   const runRecord = saveRun(app, {
     triggered_by: options.trigger || 'cron',
     started_at: startedAt,
     finished_at: nowIso(),
-    reference_time: nwp.referenceTime,
-    ensemble_reference_time: ensembleReferenceTime,
-    status: rows.length ? 'ok' : 'error',
+    reference_time: referenceTime,
+    ensemble_reference_time: ensemble ? initTimes[om.ENSEMBLE.metaDomain] : null,
+    status: entries.length ? 'ok' : 'error',
     resorts_total: resorts.length,
-    resorts_ranked: rows.length,
-    datapoint_count: nwp.datapointCount,
+    resorts_ranked: entries.length,
+    datapoint_count: values,
     errors: errorList,
   });
 
@@ -256,16 +337,28 @@ function run(app, opts) {
   }
 
   const pruned = pruneRuns(app);
-  log('run ' + nwp.referenceTime + ': ' + rows.length + '/' + resorts.length + ' ranked, ' + errorList.length + ' issue(s), ' + pruned + ' old run(s) pruned');
+  log('run ' + referenceTime + ': ' + entries.length + '/' + resorts.length + ' ranked, ~' + Math.round(weight)
+    + ' api calls, ' + errorList.length + ' issue(s), ' + pruned + ' old run(s) pruned');
 
   return {
-    status: rows.length ? 'ok' : 'error',
+    status: entries.length ? 'ok' : 'error',
     runId: runRecord.id,
-    referenceTime: nwp.referenceTime,
-    ranked: rows.length,
+    referenceTime: referenceTime,
+    ranked: entries.length,
+    apiCalls: Math.round(weight),
     errors: errorList.length,
-    top: rows.length ? { name: rows[0].resortName, score: rows[0].score } : null,
+    top: entries.length ? { name: entries[0].ranked.resortName, score: entries[0].ranked.score } : null,
   };
 }
 
-module.exports = { run: run, ensureResorts: ensureResorts, coordKey: coordKey, KEEP_RUNS: KEEP_RUNS };
+module.exports = {
+  run: run,
+  ensureResorts: ensureResorts,
+  coordKey: coordKey,
+  groupByModel: groupByModel,
+  summariseMissing: summariseMissing,
+  minutesSince: minutesSince,
+  oldest: oldest,
+  KEEP_RUNS: KEEP_RUNS,
+  MIN_INTERVAL_MINUTES: MIN_INTERVAL_MINUTES,
+};

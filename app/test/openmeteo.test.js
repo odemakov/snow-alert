@@ -1,0 +1,258 @@
+// Open-Meteo adapter tests: URL grammar, model choice, response parsing, fallback fill,
+// ensemble percentiles and the failure modes the collector must survive. Offline: the
+// transport is a fake.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const om = require('../pb_hooks/lib/openmeteo.js');
+const collector = require('../pb_hooks/lib/collector.js');
+
+const TIMES = ['2026-12-21T14:00', '2026-12-21T15:00', '2026-12-21T16:00'];
+
+/** One location as Open-Meteo returns it, keys suffixed per model when several. */
+function location(point, columns) {
+  return {
+    latitude: point.lat + 0.001,
+    longitude: point.lon - 0.001,
+    elevation: 1500,
+    hourly_units: {},
+    hourly: Object.assign({ time: TIMES }, columns),
+  };
+}
+
+function pointsFromUrl(url) {
+  const lat = url.match(/latitude=([^&]+)/)[1].split(',');
+  const lon = url.match(/longitude=([^&]+)/)[1].split(',');
+  return lat.map((v, i) => ({ lat: Number(v), lon: Number(lon[i]) }));
+}
+
+test('buildUrl lists coordinates comma-joined and pins UTC, m/s and the horizon', () => {
+  const url = om.buildUrl(om.FORECAST_URL, {
+    points: [{ lat: 46.1, lon: 7.2 }, { lat: 47.1, lon: 10.2 }],
+    hourly: ['snowfall_water_equivalent', 'snowfall_height'],
+    models: ['italia_meteo_arpae_icon_2i', 'icon_seamless'],
+    hours: 72,
+  });
+  assert.equal(
+    url,
+    'https://api.open-meteo.com/v1/forecast?latitude=46.1,47.1&longitude=7.2,10.2'
+      + '&hourly=snowfall_water_equivalent,snowfall_height'
+      + '&models=italia_meteo_arpae_icon_2i,icon_seamless&forecast_hours=72'
+      + '&timezone=UTC&wind_speed_unit=ms'
+  );
+});
+
+test('modelFor picks the national model and falls back to DWD ICON', () => {
+  assert.equal(om.modelFor('AT').model, 'geosphere_seamless');
+  assert.equal(om.modelFor('CH').model, 'meteoswiss_icon_seamless');
+  assert.equal(om.modelFor('LI').model, 'meteoswiss_icon_seamless');
+  assert.equal(om.modelFor('FR').model, 'meteofrance_seamless');
+  assert.equal(om.modelFor('IT').model, 'italia_meteo_arpae_icon_2i');
+  assert.equal(om.modelFor('DE').model, 'icon_seamless');
+  assert.equal(om.modelFor('SI').model, 'icon_seamless');
+});
+
+test('forecast plus fallback stays at weight 1 per location (<= 10 variables x models)', () => {
+  assert.equal(Object.keys(om.VARIABLES).length * 2 <= 10, true);
+  assert.equal(om.callWeight(50, 4, 2), 50);
+  assert.equal(om.callWeight(50, 15, 1), 75);
+});
+
+test('chunkPoints splits at the chunk size without losing points', () => {
+  const points = [];
+  for (let i = 0; i < 174; i++) points.push({ lat: 46 + i * 0.01, lon: 7 });
+  const chunks = om.chunkPoints(points, 50);
+  assert.deepEqual(chunks.map((c) => c.length), [50, 50, 50, 24]);
+});
+
+test('parseForecast maps names to ranking params and fills national nulls from the fallback', () => {
+  const p = { lat: 45.92, lon: 6.87 };
+  const payload = location(p, {
+    snowfall_water_equivalent_meteofrance_seamless: [1, 2, null],
+    snowfall_water_equivalent_icon_seamless: [9, 9, 3],
+    snowfall_height_meteofrance_seamless: [null, null, null],
+    snowfall_height_icon_seamless: [1200, 1300, 1400],
+    temperature_2m_meteofrance_seamless: [-2, -3, -4],
+    temperature_2m_icon_seamless: [0, 0, 0],
+    wind_gusts_10m_meteofrance_seamless: [5, 6, 7],
+    wind_gusts_10m_icon_seamless: [1, 1, 1],
+  });
+  const series = om.parseForecast(payload, [p], ['meteofrance_seamless', 'icon_seamless']);
+  assert.equal(series.length, 1);
+  assert.deepEqual(series[0].params.sf, [1, 2, 3]);
+  assert.deepEqual(series[0].params.snowlmt, [1200, 1300, 1400]);
+  assert.deepEqual(series[0].params['2t'], [-2, -3, -4]);
+  assert.deepEqual(series[0].params['10fg'], [5, 6, 7]);
+  assert.deepEqual(series[0].filledFromFallback, { sf: 1, snowlmt: 3, '2t': 0, '10fg': 0 });
+  assert.deepEqual(series[0].requested, p);
+  assert.equal(series[0].timestamps[0], '2026-12-21T14:00:00Z');
+});
+
+test('parseForecast reads unsuffixed keys when only one model was requested', () => {
+  const p = { lat: 47.4, lon: 10.9 };
+  const payload = location(p, {
+    snowfall_water_equivalent: [0.5, 0.5, 0.5],
+    snowfall_height: [900, 900, 900],
+    temperature_2m: [-5, -5, -5],
+    wind_gusts_10m: [3, 3, 3],
+  });
+  const series = om.parseForecast(payload, [p], ['icon_seamless']);
+  assert.deepEqual(series[0].params.sf, [0.5, 0.5, 0.5]);
+});
+
+test('parseForecast fails loudly on an error body or a location count mismatch', () => {
+  assert.throws(() => om.parseForecast({ error: true, reason: 'Invalid model' }, [{ lat: 1, lon: 1 }], ['x']), /Invalid model/);
+  assert.throws(() => om.parseForecast([], [{ lat: 1, lon: 1 }], ['x']), /0 locations for 1/);
+});
+
+test('cumulativePercentiles: window sums equal the percentile of the window total', () => {
+  // Member A snows early, B late, C never. Per-hour p50 would be 0 every hour (sum 0);
+  // the median 2 h total is 4.
+  const members = [[4, 0], [0, 6], [0, 0]];
+  const pct = om.cumulativePercentiles(members, 2, [10, 50, 90]);
+  assert.deepEqual(pct[50], [0, 4]);
+  assert.equal(pct[50][0] + pct[50][1], 4);
+  assert.ok(pct[90][0] + pct[90][1] > 4);
+  pct[10].concat(pct[50], pct[90]).forEach((v) => assert.ok(v >= 0));
+});
+
+test('cumulativePercentiles stops at the horizon instead of inventing values', () => {
+  const pct = om.cumulativePercentiles([[1, null, 1], [1, 1, 1]], 3, [50]);
+  assert.deepEqual(pct[50], [1, null, null]);
+});
+
+test('parseEnsemble uses the control run and every member column', () => {
+  const p = { lat: 46.96, lon: 11.0 };
+  const payload = location(p, {
+    snowfall_water_equivalent: [1, 1, 1],
+    snowfall_water_equivalent_member01: [2, 2, 2],
+    snowfall_water_equivalent_member02: [3, 3, 3],
+  });
+  const series = om.parseEnsemble(payload, [p]);
+  assert.equal(series[0].members, 3);
+  assert.deepEqual(series[0].params.sf_p50, [2, 2, 2]);
+});
+
+test('fetchForecast sends one request per chunk and keeps series keyed by requested point', () => {
+  const calls = [];
+  const http = {
+    send(config) {
+      calls.push(config.url);
+      const pts = pointsFromUrl(config.url);
+      return {
+        statusCode: 200,
+        json: pts.map((p) => location(p, {
+          snowfall_water_equivalent_geosphere_seamless: [1, 1, 1],
+          snowfall_water_equivalent_icon_seamless: [0, 0, 0],
+        })),
+      };
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 120; i++) points.push({ lat: 46 + i * 0.001, lon: 11 });
+  const res = om.fetchForecast(http, { points: points, model: 'geosphere_seamless', fallback: 'icon_seamless' });
+  assert.equal(calls.length, 3);
+  assert.equal(res.series.length, 120);
+  assert.equal(res.weight, 120);
+  assert.ok(calls[0].indexOf('models=geosphere_seamless,icon_seamless') !== -1);
+  const indexed = om.indexByCoord(res.series);
+  assert.ok(indexed[points[119].lat + ',' + points[119].lon]);
+});
+
+test('fetchForecast does not request the fallback twice when it is the national model', () => {
+  let url = '';
+  const http = {
+    send(config) {
+      url = config.url;
+      return { statusCode: 200, json: location(pointsFromUrl(config.url)[0], { snowfall_water_equivalent: [0, 0, 0] }) };
+    },
+  };
+  om.fetchForecast(http, { points: [{ lat: 47.4, lon: 10.9 }], model: 'icon_seamless', fallback: 'icon_seamless' });
+  assert.ok(url.indexOf('models=icon_seamless&') !== -1);
+});
+
+test('fetchForecast throws a typed error on rate limiting and on a bad request', () => {
+  const limited = { send: () => ({ statusCode: 429, json: { error: true, reason: 'Daily API request limit exceeded' } }) };
+  assert.throws(() => om.fetchForecast(limited, { points: [{ lat: 46, lon: 7 }], model: 'x' }), (e) => e.code === 'rate_limited');
+  const bad = { send: () => ({ statusCode: 400, json: { error: true, reason: 'Cannot initialize MultiDomains' } }) };
+  assert.throws(() => om.fetchForecast(bad, { points: [{ lat: 46, lon: 7 }], model: 'x' }), (e) => e.code === 'bad_request' && /MultiDomains/.test(e.message));
+});
+
+test('fetchForecast records a chunk that keeps failing after retries and keeps going', () => {
+  const urls = [];
+  const http = {
+    send(config) {
+      urls.push(config.url);
+      if (config.url.indexOf('latitude=46,') !== -1) throw new Error('dial tcp: timeout');
+      return { statusCode: 200, json: pointsFromUrl(config.url).map((p) => location(p, {})) };
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 60; i++) points.push({ lat: 46 + i * 0.001, lon: 7 });
+  const res = om.fetchForecast(http, { points: points, model: 'x' }, { retryDelaysMs: [0, 0] });
+  assert.equal(urls.length, 4, '3 attempts for chunk 0, 1 for chunk 1');
+  assert.equal(res.errors[0].code, 'network');
+  assert.equal(res.errors[0].points, 50);
+  assert.equal(res.series.length, 10);
+});
+
+test('a 503 overload is retried with the configured delays, then succeeds', () => {
+  let n = 0;
+  const slept = [];
+  const http = {
+    send(config) {
+      n++;
+      if (n < 3) return { statusCode: 503, json: { error: true, reason: 'The service is overloaded' } };
+      return { statusCode: 200, json: location(pointsFromUrl(config.url)[0], {}) };
+    },
+  };
+  const res = om.fetchForecast(http, { points: [{ lat: 46, lon: 7 }], model: 'x' }, {
+    retryDelaysMs: [3000, 10000],
+    sleep: (ms) => slept.push(ms),
+  });
+  assert.equal(n, 3);
+  assert.deepEqual(slept, [3000, 10000]);
+  assert.equal(res.errors.length, 0);
+  assert.equal(res.series.length, 1);
+});
+
+test('a 503 that never clears becomes an overloaded chunk error, not a throw', () => {
+  const http = { send: () => ({ statusCode: 503, json: { error: true, reason: 'The service is overloaded' } }) };
+  const res = om.fetchForecast(http, { points: [{ lat: 46, lon: 7 }], model: 'x' }, { retryDelaysMs: [0] });
+  assert.equal(res.errors[0].code, 'overloaded');
+  assert.match(res.errors[0].message, /overloaded \(2 attempts\)/);
+});
+
+test('a 400 is not retried', () => {
+  let n = 0;
+  const http = { send: () => { n++; return { statusCode: 400, json: { error: true, reason: 'bad' } }; } };
+  assert.throws(() => om.fetchForecast(http, { points: [{ lat: 46, lon: 7 }], model: 'x' }, { retryDelaysMs: [0, 0] }));
+  assert.equal(n, 1);
+});
+
+test('fetchInitTime turns meta.json into ISO UTC and reports a miss without throwing', () => {
+  const ok = { send: () => ({ statusCode: 200, json: { last_run_initialisation_time: 1798113600 } }) };
+  assert.deepEqual(om.fetchInitTime(ok, 'italia_meteo_arpae_icon_2i'), { initTime: '2026-12-24T12:00:00.000Z', error: null });
+  const missing = { send: () => ({ statusCode: 404, json: { error: true } }) };
+  assert.equal(om.fetchInitTime(missing, 'nope').error.code, 'no_meta');
+  const busy = { send: () => ({ statusCode: 503, json: { error: true, reason: 'The service is overloaded' } }) };
+  assert.equal(om.fetchInitTime(busy, 'x', { retryDelaysMs: [0] }).error.code, 'overloaded');
+});
+
+test('collector groups resorts by model and computes the guard helpers', () => {
+  const groups = collector.groupByModel([
+    { slug: 'a', country: 'CH' },
+    { slug: 'b', country: 'AT' },
+    { slug: 'c', country: 'LI' },
+  ], om.modelFor);
+  assert.deepEqual(groups.map((g) => g.config.model), ['meteoswiss_icon_seamless', 'geosphere_seamless']);
+  assert.deepEqual(groups[0].resorts.map((r) => r.slug), ['a', 'c']);
+  const now = Date.parse('2026-12-21T15:00:00Z');
+  assert.equal(collector.minutesSince('2026-12-21 14:00:00.000Z', now), 60);
+  assert.equal(collector.minutesSince('', now), null);
+  const summary = collector.summariseMissing('geosphere_seamless', ['a', 'b', 'c', 'd', 'e', 'f', 'g'], 30);
+  assert.equal(summary.code, 'no_series');
+  assert.equal(summary.message, '7/30 resorts without forecast: a, b, c, d, e, +2 more');
+  assert.equal(collector.oldest(['2026-12-21T12:00:00.000Z', null, '2026-12-21T09:00:00.000Z']), '2026-12-21T09:00:00.000Z');
+});

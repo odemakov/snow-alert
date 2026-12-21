@@ -111,7 +111,7 @@ function hoursBetween(aIso, bIso) {
  *
  * @param {object} input
  * @param {object} input.resort     {id, name, baseM, peakM}
- * @param {Series} input.forecast   nwp-v2 series: sf, snowlmt, 2t, 10fg
+ * @param {Series} input.forecast   hourly series: sf (mm), snowlmt (m), 2t (C), 10fg (m/s)
  * @param {Series|null} input.ensemble  optional sf_p10/p50/p90 + snowlmt_p10/p50/p90
  * @param {number} [input.slr]      override for the water->snow conversion
  * @param {string} [input.nowIso]   clock injection, for tests
@@ -166,9 +166,9 @@ function rankResort(input) {
   const confidence = confidenceFrom(band, w48.missing, forecast24.missing);
 
   const factors = [
-    factor('snow24', 'fresh snow, next 24 h', clamp01(w24.sum / (cfg.targets.snow24Cm / effSlr)), cfg.weights.snow24,
+    factor('snow24', 'fresh snow, next day', clamp01(w24.sum / (cfg.targets.snow24Cm / effSlr)), cfg.weights.snow24,
       `${forecast24.cm} cm at slr ${effSlr}`),
-    factor('snow48', 'fresh snow, next 48 h', clamp01(w48.sum / (cfg.targets.snow48Cm / effSlr)), cfg.weights.snow48,
+    factor('snow48', 'fresh snow, next 2 days', clamp01(w48.sum / (cfg.targets.snow48Cm / effSlr)), cfg.weights.snow48,
       `${forecast48.cm} cm at slr ${effSlr}`),
     factor('snowLine', 'base above snow line', line === null ? 0 : line.ratio, cfg.weights.snowLine,
       line === null ? 'no snow-line data' : `snow line ${Math.round(snowlmtMean)} m vs base ${resort.baseM} m (gap ${line.gapM} m)`),
