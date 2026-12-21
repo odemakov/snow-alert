@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fbfbfa" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#14161a" media="(prefers-color-scheme: dark)">
+<title>Snow Alert — Alpine powder ranking</title>
+<style>
+  /* Mobile-first: the base rules are the 320px phone layout. Everything wider is an
+     addition inside a min-width query, never a subtraction. */
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfbfa;
+    --fg: #17181a;
+    --muted: #6b6f76;
+    --line: #e2e3e6;
+    --accent: #1b5fbe;
+    --warn: #a5541a;
+    --gutter: .875rem;
+    --tap: 2.75rem; /* 44px minimum touch target */
+    --radius: .5rem;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14161a;
+      --fg: #e8eaed;
+      --muted: #9aa0a8;
+      --line: #2a2e35;
+      --accent: #7aa9f0;
+      --warn: #e0a262;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    padding: .75rem max(var(--gutter), env(safe-area-inset-right))
+             calc(2.5rem + env(safe-area-inset-bottom))
+             max(var(--gutter), env(safe-area-inset-left));
+    background: var(--bg);
+    color: var(--fg);
+    font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 60rem; margin: 0 auto; }
+
+  /* ---- header ---- */
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; margin-bottom: .25rem; }
+  h1 { font-size: 1.25rem; margin: 0; letter-spacing: -.01em; flex: 0 1 auto; }
+  .meta { color: var(--muted); font-size: .85rem; }
+  .meta a { color: inherit; }
+  #run-meta { order: 10; flex: 0 1 auto; margin-left: auto; text-align: right; } /* right-hand side of the header */
+  #run-help { order: 11; }
+
+  /* ---- controls: one full-width row each on a phone ---- */
+  .controls-bar { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; margin: 1rem 0 .75rem; }
+  #status { flex: 1 1 auto; text-align: right; }
+  .controls { display: flex; flex-direction: column; gap: .5rem; margin: 0 0 1.25rem; }
+  .controls[hidden] { display: none; }
+  .control { display: flex; align-items: center; gap: .5rem; min-width: 0; }
+  .control > select,
+  .control > input[type="search"],
+  .control > details.dropdown { flex: 1 1 auto; min-width: 0; }
+  .control > details.info { flex: none; }
+  .control.actions { gap: .5rem; flex-wrap: wrap; }
+  .control.actions button { flex: 1 1 auto; }
+
+  button, select, input[type="search"] {
+    font: inherit;
+    font-size: 1rem; /* 16px: iOS does not zoom the page on focus below this */
+    min-height: var(--tap);
+    padding: .5rem .75rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--bg);
+    color: inherit;
+  }
+  input[type="search"]:focus { border-color: var(--accent); outline: 2px solid transparent; outline-offset: 2px; }
+  input[type="search"] { min-width: 0; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+  .flags { display: flex; gap: .35rem; align-items: center; flex-wrap: wrap; }
+  button.flag { display: inline-flex; align-items: center; gap: .35rem; padding: .25rem .45rem; }
+  .flag { display: inline-flex; align-items: center; }
+  .flag svg { display: block; height: 1rem; width: auto; border: 1px solid var(--line); border-radius: 2px; }
+
+  /* Filter dropdowns are a bottom sheet on phones, a popover on wider screens. */
+  details.dropdown { position: relative; }
+  details.dropdown > summary {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    list-style: none;
+    cursor: pointer;
+    font-size: .9rem;
+    min-height: var(--tap);
+    padding: .5rem .75rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  details.dropdown > summary::-webkit-details-marker { display: none; }
+  details.dropdown > summary:hover { border-color: var(--accent); color: var(--accent); }
+  details.dropdown .panel {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    max-height: 70vh;
+    overflow-y: auto;
+    padding: .75rem max(var(--gutter), env(safe-area-inset-left))
+             calc(.75rem + env(safe-area-inset-bottom));
+    background: var(--bg);
+    border-top: 1px solid var(--line);
+    border-radius: 1rem 1rem 0 0;
+    box-shadow: 0 -8px 32px rgba(0, 0, 0, .2);
+    font-size: .95rem;
+  }
+  details.dropdown label.option {
+    display: flex;
+    align-items: center;
+    gap: .65rem;
+    min-height: var(--tap);
+    padding: .25rem .35rem;
+    border-radius: var(--radius);
+    cursor: pointer;
+  }
+  details.dropdown label.option:hover { background: var(--line); }
+  details.dropdown label.option input { width: 1.25rem; height: 1.25rem; accent-color: var(--accent); flex: none; }
+  details.dropdown label.option .count { margin-left: auto; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #country-label { display: inline-flex; align-items: center; gap: .25rem; }
+
+  /* ---- ranked list ---- */
+  ol.list { list-style: none; margin: 0; padding: 0; }
+  li.row { border-top: 1px solid var(--line); padding: .9rem 0; }
+  li.row:last-child { border-bottom: 1px solid var(--line); }
+  .row-head { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .5rem; }
+  .pos { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 1.25rem; order: 1; }
+  .name { font-weight: 600; order: 2; flex: 0 1 auto; min-width: 0; } /* flag and badges sit right after the name */
+  .score { font-variant-numeric: tabular-nums; font-weight: 600; font-size: 1.05rem; }
+  .score-group { display: inline-flex; align-items: center; gap: .35rem; order: 3; margin-left: auto; } /* confidence badge + help sit just left of the score */
+  .row-head > .flag { order: 4; }
+  .row-head > .badges { order: 5; }
+  .badges { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    font-size: .75rem;
+    padding: .1rem .45rem;
+    border: 1px solid var(--line);
+    border-radius: 1rem;
+    color: var(--muted);
+  }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+  .badge.pass { color: var(--accent); }
+  .numbers { display: flex; flex-wrap: wrap; gap: .35rem .75rem; margin: .5rem 0 0; font-size: .9rem; }
+  .numbers b { font-weight: 600; }
+  .numbers details.info { margin: 0; }
+  details { margin: .5rem 0 0; font-size: .85rem; }
+  summary { cursor: pointer; color: var(--muted); }
+  .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: .5rem; }
+  /* one line per factor: short columns never wrap, the basis column wraps only at
+     word boundaries, and the wrapper scrolls sideways if the screen is narrower */
+  table { border-collapse: collapse; width: 100%; min-width: 42rem; font-size: .82rem; }
+  th, td { text-align: left; padding: .2rem .5rem .2rem 0; vertical-align: top; }
+  th:not(:last-child), td:not(:last-child) { white-space: nowrap; }
+  th:last-child, td:last-child { min-width: 13rem; }
+  th { color: var(--muted); font-weight: 500; }
+  td.num { font-variant-numeric: tabular-nums; }
+  footer { margin-top: 2rem; color: var(--muted); font-size: .8rem; }
+  .error { color: var(--warn); }
+
+  /* ---- inline "i" help ---- */
+  details.info { position: relative; display: inline-flex; align-items: center; margin: 0; font-size: .85rem; }
+  details.info > summary {
+    position: relative;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 1.5rem; height: 1.5rem; border: 1px solid var(--line); border-radius: 50%;
+    color: var(--muted); font: italic 600 .75rem/1 Georgia, serif;
+    list-style: none; cursor: pointer; user-select: none; flex: none;
+  }
+  /* invisible padding so the 24px circle is still a 44px finger target */
+  details.info > summary::after { content: ''; position: absolute; inset: -.6rem; }
+  details.info > summary::-webkit-details-marker { display: none; }
+  details.info > summary:hover, details.info[open] > summary { border-color: var(--accent); color: var(--accent); }
+  details.info .tip {
+    position: fixed;
+    left: max(var(--gutter), env(safe-area-inset-left));
+    right: max(var(--gutter), env(safe-area-inset-right));
+    bottom: calc(var(--gutter) + env(safe-area-inset-bottom));
+    z-index: 50;
+    width: auto;
+    max-width: none;
+    padding: .6rem .75rem; background: var(--bg); border: 1px solid var(--line);
+    border-radius: var(--radius); font-size: .85rem; font-weight: 400; font-style: normal;
+    line-height: 1.45; color: var(--fg); box-shadow: 0 4px 16px rgba(0, 0, 0, .14);
+  }
+  details.info .tip p { margin: 0 0 .4rem; }
+  details.info .tip p:last-child { margin-bottom: 0; }
+  details.info .tip ul { margin: 0 0 .4rem; padding-left: 1.1rem; }
+  details.info .tip li { margin: .1rem 0; }
+  details.info .tip strong { font-weight: 600; }
+  details.info .tip .meta { font-size: .78rem; }
+  details.info.inline-tip > summary { vertical-align: middle; }
+
+  /* ---- tablet and up: the desktop reading of the same markup ---- */
+  @media (min-width: 48rem) {
+    :root { --gutter: 1rem; }
+    body { padding: 2rem var(--gutter) 4rem; }
+    header { gap: .75rem; align-items: baseline; }
+    h1 { font-size: 1.35rem; }
+    #run-meta { order: 0; flex: 0 1 auto; margin-left: auto; }
+    #run-help { order: 0; }
+    .controls { flex-direction: row; flex-wrap: wrap; align-items: center; gap: .75rem; }
+    .controls-bar { margin: .75rem 0 .5rem; gap: .75rem; }
+    .control { flex: 0 0 auto; }
+    .control.actions { gap: .5rem; flex-wrap: nowrap; }
+    .control.actions button { flex: 0 0 auto; }
+    button, select, input[type="search"], details.dropdown > summary { font-size: .85rem; min-height: 0; padding: .35rem .6rem; }
+    details.dropdown .panel {
+      position: absolute; top: calc(100% + .35rem); left: 0; right: auto; bottom: auto;
+      z-index: 10; min-width: 13rem; max-height: none; padding: .35rem;
+      border: 1px solid var(--line); border-radius: var(--radius); box-shadow: none;
+      font-size: .85rem;
+    }
+    details.dropdown .panel.pass-panel { min-width: 17rem; }
+    details.dropdown label.option { min-height: 0; gap: .5rem; }
+    details.dropdown label.option input { width: auto; height: auto; }
+    .row-head { align-items: baseline; gap: .75rem; }
+    .pos, .name, .score-group, .row-head > .flag, .row-head > .badges { order: 0; }
+    .score { font-size: 1rem; }
+    .badges { display: inline-flex; }
+    .numbers { margin: .4rem 0 0 2.25rem; gap: .35rem 1rem; }
+    details { margin: .5rem 0 0 2.25rem; }
+    details.info > summary { width: 1.05rem; height: 1.05rem; font-size: .7rem; }
+    details.info > summary::after { inset: -.35rem; }
+    details.info .tip {
+      position: absolute; top: calc(100% + .35rem); left: 0; right: auto; bottom: auto;
+      z-index: 30; width: max-content; max-width: min(23rem, 82vw);
+      padding: .55rem .7rem; font-size: .82rem;
+    }
+    details.info .tip.right { left: auto; right: 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Snow Alert</h1>
+    <details class="info">
+      <summary aria-label="about this app" title="about this app">i</summary>
+      <div class="tip">
+        <p><strong>What this is.</strong> A ranked shortlist of Alpine resorts for powder snow.
+        The list covers the whole Alps; distance is not scored (see the footer).</p>
+        <p><strong>Data.</strong> GeoSphere Austria Dataset API (CC BY 4.0):
+        <code>nwp-v2-1h-1km</code> deterministic forecast and
+        <code>ensemble-v2-1h-1km</code> percentiles, fetched once per forecast run by an
+        hourly collector and stored in PocketBase. No live API call happens on page render.</p>
+        <p><strong>Score (0–100).</strong> Weighted sum of four factors, all shown per row under
+        "why this rank": fresh snow next 24 h (38%), next 48 h (29%), resort base above the
+        snow line (24%), ensemble agreement (9%). No black-box terms.</p>
+        <p><strong>Snow depth.</strong> Water equivalent (mm) × SLR (snow-to-liquid ratio, cm
+        snow per mm water, 0.7–1.5 from temperature). The SLR used is shown per row.</p>
+        <p class="meta">Snow line is the model's melt level, not a resort measurement.
+        Coordinates are unverified; drive times are not estimated. All dates are shown in your
+        local timezone. If a source is missing or stale, the row says so — nothing is silently
+        extrapolated.</p>
+      </div>
+    </details>
+    <span class="meta" id="run-meta">loading…</span>
+    <details class="info" id="run-help">
+      <summary aria-label="what the timestamps mean" title="what the timestamps mean">i</summary>
+      <div class="tip">
+        <p><strong>forecast run</strong> — model initialisation time of the GeoSphere forecast
+        this data came from (issued in UTC, shown in your local time).</p>
+        <p><strong>refreshed</strong> — when our collector finished fetching that run, computing
+        the rankings and saving them.</p>
+        <p class="meta">Tick runs hourly; when GeoSphere has not issued a newer run, the
+        collector reuses the previous one.</p>
+      </div>
+    </details>
+  </header>
+  <div class="controls-bar">
+    <button id="toggle-filters" type="button" aria-expanded="true" aria-controls="filters-panel"
+            title="show or hide the filter controls">hide filters</button>
+    <span class="meta" id="status"></span>
+  </div>
+  <div class="controls" id="filters-panel">
+    <div class="control">
+      <label class="meta" for="resort-search">resort</label>
+      <input id="resort-search" type="search" placeholder="name filter" autocomplete="off"
+             spellcheck="false" aria-label="filter resorts by name" enterkeyhint="search">
+      <details class="info">
+        <summary aria-label="about the resort name filter" title="about the resort name filter">i</summary>
+        <div class="tip">
+          <p>Filter the list by resort name as you type. Matching ignores case and accents;
+          letters may skip characters, so <em>vrb</em> finds Verbier and <em>trvll</em> finds
+          Trois Vallées. Several words must all match.</p>
+          <p class="meta">Clear the field (or press Escape in it) to show all resorts again.</p>
+        </div>
+      </details>
+    </div>
+    <div class="control">
+      <label class="meta" for="sort">sort</label>
+      <select id="sort">
+        <option value="score">score</option>
+        <option value="snow24_cm">next 24 h</option>
+        <option value="snow48_cm">next 48 h</option>
+        <option value="p90_cm">p90 48 h</option>
+      </select>
+      <details class="info">
+        <summary aria-label="what the sort options mean" title="what the sort options mean">i</summary>
+        <div class="tip">
+          <p><strong>Sort options</strong> — all descending:</p>
+          <ul>
+            <li><strong>score</strong> — weighted score from 0 to 100: fresh snow next 24 h
+            (38%), next 48 h (29%), base above snow line (24%), ensemble agreement (9%).
+            Weights are renormalised from 1.0 to 100; no access or drive factor. Open
+            “why this rank” on a row for each term.</li>
+            <li><strong>next 24 h</strong> — deterministic fresh snow over the next 24 hourly steps, cm.</li>
+            <li><strong>next 48 h</strong> — deterministic fresh snow over the next 48 h, cm.</li>
+            <li><strong>p90 48 h</strong> — upper bound of the ensemble's 48 h range: the optimistic
+            scenario, useful to spot where the upside is but agreement is poor.</li>
+          </ul>
+          <p class="meta">Click "why this rank" on a row for its factor breakdown.</p>
+        </div>
+      </details>
+    </div>
+    <div class="control">
+      <details class="dropdown" id="country-filter">
+        <summary><span class="meta">country</span><span id="country-label">all</span></summary>
+        <div class="panel" id="country-options" role="group" aria-label="filter by country"></div>
+      </details>
+      <details class="info">
+        <summary aria-label="about the country filter" title="about the country filter">i</summary>
+        <div class="tip">
+          <p>Filter the list by Alpine country. Tick several to show their union; tick none to
+          show all. Counts are the number of ranked resorts present in this run.</p>
+        </div>
+      </details>
+    </div>
+    <div class="control">
+      <details class="dropdown" id="pass-filter">
+        <summary><span class="meta">ski pass</span><span id="pass-label">all</span></summary>
+        <div class="panel pass-panel" id="pass-options" role="group" aria-label="filter by ski pass"></div>
+      </details>
+      <details class="info">
+        <summary aria-label="about the ski pass filter" title="about the ski pass filter">i</summary>
+        <div class="tip">
+          <p>Multi-resort season passes (Magic Pass, Snow Card Tirol, Dolomiti Superski,
+          Ski amadé, Mont Blanc Unlimited, ...). Tick one or more to show resorts covered by
+          any ticked pass; tick none to show all. A resort can belong to several passes.</p>
+          <p class="meta">Membership is the operator's published list for the current season
+          (2026/27) and only covers resorts in our catalogue. Pass badges on each row carry the
+          pass website in their tooltip. Not every pass covers every lift in a resort.</p>
+        </div>
+      </details>
+    </div>
+    <div class="control actions">
+      <button id="reset-filters" type="button" title="clear search, sort, country and ski pass filters">reset filters</button>
+    </div>
+  </div>
+  <ol class="list" id="list"></ol>
+  <footer>
+    Forecast: GeoSphere Austria Dataset API, <code>nwp-v2-1h-1km</code> + <code>ensemble-v2-1h-1km</code>
+    (CC BY 4.0). Snow depth = water equivalent × SLR, shown per row. Snow line is the model's
+    melt level, not a resort measurement. Coordinates are unverified. Drive times are not
+    estimated: the ranking has no access factor. New snow windows are next 24 h, next 48 h and
+    the full run (up to 61 h); spread is the ensemble p10–p90 over 48 h. Click any
+    <span aria-hidden="true" style="font-style:italic;font-weight:600">i</span> for details.
+  </footer>
+</main>
+<script src="app.js?v=21"></script>
+</body>
+</html>

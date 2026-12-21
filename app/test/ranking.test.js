@@ -1,0 +1,161 @@
+// Ranking domain tests. Pure functions over synthetic fixtures — no PocketBase, no network.
+// Run: docker compose run --rm test  (or: node --test from app/)
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const ranking = require('../pb_hooks/lib/ranking.js');
+
+const RESORT = { id: 'r1', name: 'Testville', baseM: 1500, peakM: 2800 };
+
+/** Build a series of `steps` hourly values, with optional null injections. */
+function series(params, steps) {
+  const timestamps = [];
+  for (let i = 0; i < steps; i++) timestamps.push(new Date(Date.UTC(2026, 11, 15, i)).toISOString());
+  return { timestamps: timestamps, params: params };
+}
+
+function flat(value, steps) {
+  const out = [];
+  for (let i = 0; i < steps; i++) out.push(value);
+  return out;
+}
+
+test('sumSteps ignores nulls but reports them', () => {
+  const agg = ranking.sumSteps([1, null, 2, undefined, 3, NaN], 6);
+  assert.equal(agg.sum, 6);
+  assert.equal(agg.used, 3);
+  assert.equal(agg.missing, 3);
+  assert.equal(agg.steps, 6);
+});
+
+test('sumSteps stops at the requested step count, not the series length', () => {
+  const agg = ranking.sumSteps(flat(1, 61), 24);
+  assert.equal(agg.sum, 24);
+  assert.equal(agg.steps, 24);
+});
+
+test('snowDepthCm converts water equivalent at the documented default', () => {
+  assert.equal(ranking.snowDepthCm(10), 10);
+  assert.equal(ranking.snowDepthCm(10, 1.2), 12);
+  assert.equal(ranking.snowDepthCm(null), null);
+});
+
+test('slrForTemp is clamped so a marginal storm cannot read as powder', () => {
+  assert.equal(ranking.slrForTemp(0), 1);
+  assert.equal(ranking.slrForTemp(-10), 1.5);
+  assert.equal(ranking.slrForTemp(10), 0.7);
+  assert.equal(ranking.slrForTemp(null), 1);
+});
+
+test('snowLineFactor: base well below the snow line scores zero', () => {
+  const wet = ranking.snowLineFactor(1200, 2400, 200);
+  assert.equal(wet.ratio, 0);
+  assert.equal(wet.baseM, 1200);
+});
+
+test('snowLineFactor: base at the snow line is in the muddle, not at the top', () => {
+  const meh = ranking.snowLineFactor(2000, 2000, 200);
+  assert.ok(meh.ratio > 0.1 && meh.ratio < 0.8, 'ratio ' + meh.ratio);
+});
+
+test('snowLineFactor: base above the margin scores full marks', () => {
+  const good = ranking.snowLineFactor(1500, 1200, 200);
+  assert.equal(good.ratio, 1);
+});
+
+test('ensembleBand returns nulls when the ensemble run is missing (D6)', () => {
+  const band = ranking.ensembleBand(null, 48, 1);
+  assert.equal(band.available, false);
+  assert.equal(band.p50Cm, null);
+});
+
+test('ensembleBand converts percentiles with the same slr', () => {
+  const ens = series({ sf_p10: flat(1, 61), sf_p50: flat(2, 61), sf_p90: flat(5, 61) }, 61);
+  const band = ranking.ensembleBand(ens, 24, 1.5);
+  assert.equal(band.available, true);
+  assert.equal(band.p50Cm, 72);
+  assert.equal(band.p90Cm, 180);
+});
+
+test('rankResort produces the four windows over the right horizons', () => {
+  const forecast = series(
+    { sf: flat(1, 61), snowlmt: flat(1000, 61), '2t': flat(-2, 61), '10fg': flat(10, 61) },
+    61
+  );
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: forecast,
+    ensemble: null,
+    referenceTime: '2026-12-15T00:00:00+00:00',
+    nowIso: '2026-12-15T01:00:00+00:00',
+  });
+  assert.equal(out.factors.windows.next24h.waterMm, 24);
+  assert.equal(out.factors.windows.next48h.waterMm, 48);
+  assert.equal(out.factors.windows.fullRun.waterMm, 61);
+  assert.equal(out.factors.windows.fullRun.horizonHours, 61);
+  // 1 mm/h at -2 C: slr 1.1, so 24 mm over 24 h is ~26.4 cm
+  assert.equal(out.snow24Cm, 26.4);
+  assert.equal(out.slr, 1.1);
+});
+
+test('rankResort keeps every factor and its weight in the output (D2 explainability)', () => {
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0, 61), snowlmt: flat(900, 61), '2t': flat(-3, 61) }, 61),
+  });
+  const keys = out.factors.contributions.map((c) => c.key);
+  assert.deepEqual(keys, ['snow24', 'snow48', 'snowLine', 'confidence']);
+  const weightSum = out.factors.contributions.reduce((acc, c) => acc + c.weight, 0);
+  assert.ok(Math.abs(weightSum - 1) < 1e-9, 'weights sum to 1, got ' + weightSum);
+  out.factors.contributions.forEach((c) => {
+    assert.equal(typeof c.note, 'string');
+    assert.ok(c.note.length > 0);
+    assert.ok(c.contribution <= c.weight + 1e-9);
+  });
+});
+
+test('rankResort flags a stale forecast past the documented window (D6)', () => {
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0, 61), snowlmt: flat(1200, 61), '2t': flat(0, 61) }, 61),
+    referenceTime: '2026-12-15T00:00:00+00:00',
+    nowIso: '2026-12-15T09:00:00+00:00',
+  });
+  assert.equal(out.stale, true);
+  assert.equal(out.staleHours, 9);
+});
+
+test('rankResort marks missing ensemble explicitly instead of inventing spread', () => {
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(2, 61), snowlmt: flat(1200, 61), '2t': flat(-1, 61) }, 61),
+    ensemble: null,
+  });
+  assert.equal(out.p50Cm, null);
+  assert.equal(out.confidence, 'unknown');
+  assert.equal(out.factors.missing.ensemble, 'no spread available');
+});
+
+test('rankAll sorts by score and assigns positions', () => {
+  const wet = { id: 'a', name: 'Rain', baseM: 900, peakM: 1200 };
+  const dry = { id: 'b', name: 'Powder', baseM: 2200, peakM: 3000 };
+  const forecastFor = (sfPerHour, snowLine) =>
+    series({ sf: flat(sfPerHour, 61), snowlmt: flat(snowLine, 61), '2t': flat(-5, 61) }, 61);
+
+  const rows = ranking.rankAll([
+    { resort: wet, forecast: forecastFor(0.2, 2400) },
+    { resort: dry, forecast: forecastFor(3, 900) },
+  ]);
+  assert.equal(rows[0].resortName, 'Powder');
+  assert.equal(rows[0].position, 1);
+  assert.equal(rows[1].position, 2);
+});
+
+test('mergeConfig overrides weights without dropping the rest', () => {
+  const cfg = ranking.mergeConfig({ weights: { snow24: 0.5 } });
+  assert.equal(cfg.weights.snow24, 0.5);
+  assert.equal(cfg.weights.confidence, ranking.DEFAULTS.weights.confidence);
+  assert.equal(cfg.weights.access, undefined);
+  assert.equal(cfg.targets.snow24Cm, ranking.DEFAULTS.targets.snow24Cm);
+});

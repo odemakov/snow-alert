@@ -1,0 +1,317 @@
+// Pure ranking domain. No PocketBase, no network, no clock: everything is an argument.
+// Loaded two ways: require() from pb_hooks (goja) and require() from test/ (node --test).
+// Keep to syntax goja handles: const/let, arrows, map/filter/reduce, template strings.
+// Do not use: fetch, async, setTimeout, flat/flatMap, Object.fromEntries, optional chaining.
+
+/** @typedef {{timestamps: string[], params: Record<string, (number|null)[]>}} Series */
+
+const DEFAULTS = {
+  // cm of snow per mm water equivalent (D3). Explicit, never hidden.
+  slr: 1.0,
+  // seconds the forecast may lag reality before rows are flagged stale (D6).
+  staleAfterHours: 6,
+  // metres below the snow line where the base is assumed wet (see snow-forecast-metrics).
+  snowLineMargin: 200,
+  // No access/drive factor: drive times were unverified estimates, so they were removed
+  // from the ranking entirely. The remaining weights are renormalized to sum to 1.
+  weights: {
+    snow24: 0.38,
+    snow48: 0.29,
+    snowLine: 0.24,
+    confidence: 0.09,
+  },
+  targets: {
+    snow24Cm: 20,
+    snow48Cm: 35,
+  },
+};
+
+/**
+ * Sum the first `steps` values, skipping nulls but reporting how many were skipped.
+ * @returns {{sum: number, used: number, missing: number, steps: number}}
+ */
+function sumSteps(values, steps) {
+  const limit = Math.min(steps, values.length);
+  let sum = 0;
+  let used = 0;
+  let missing = 0;
+  for (let i = 0; i < limit; i++) {
+    const v = values[i];
+    if (v === null || v === undefined || isNaN(v)) {
+      missing++;
+      continue;
+    }
+    sum += v;
+    used++;
+  }
+  return { sum: sum, used: used, missing: missing, steps: limit };
+}
+
+/** Water equivalent (mm) -> snow depth (cm) at an explicit snow-to-liquid ratio. */
+function snowDepthCm(waterMm, slr) {
+  if (waterMm === null || waterMm === undefined || isNaN(waterMm)) return null;
+  return round1(waterMm * (slr === undefined ? DEFAULTS.slr : slr));
+}
+
+/**
+ * Temperature-aware SLR, clamped so it can never turn a marginal storm into a powder day.
+ * Still returned as a number, still shown in the UI as the assumption used.
+ */
+function slrForTemp(t2m) {
+  if (t2m === null || t2m === undefined || isNaN(t2m)) return DEFAULTS.slr;
+  // 1.0 at 0 C, +0.05 per degree below, -0.05 per degree above, clamped to [0.7, 1.5].
+  const raw = 1.0 - t2m * 0.05;
+  return round2(Math.max(0.7, Math.min(1.5, raw)));
+}
+
+/** Mean of the first `steps` non-null values, or null when nothing is usable. */
+function meanSteps(values, steps) {
+  const agg = sumSteps(values, steps);
+  if (agg.used === 0) return null;
+  return agg.sum / agg.used;
+}
+
+/** Difference between resort base altitude and the mean snow line over the window. */
+function snowLineFactor(baseM, snowLineMeanM, margin) {
+  if (snowLineMeanM === null || snowLineMeanM === undefined) return null;
+  const m = margin === undefined ? DEFAULTS.snowLineMargin : margin;
+  // A base at the modelled snow line is marginal, not perfect: full credit only once the
+  // base sits `margin` metres above the line, zero once it is 400 m below it.
+  const gap = baseM - snowLineMeanM;
+  const scaled = (gap + 400) / (400 + m);
+  return { baseM: baseM, snowLineM: Math.round(snowLineMeanM), gapM: Math.round(gap), ratio: round3(clamp01(scaled)) };
+}
+
+function clamp01(x) {
+  if (isNaN(x)) return 0;
+  return Math.max(0, Math.min(1, x));
+}
+
+function round1(x) {
+  return Math.round(x * 10) / 10;
+}
+
+function round2(x) {
+  return Math.round(x * 100) / 100;
+}
+
+function round3(x) {
+  return Math.round(x * 1000) / 1000;
+}
+
+function hoursBetween(aIso, bIso) {
+  const a = new Date(aIso).getTime();
+  const b = new Date(bIso).getTime();
+  if (isNaN(a) || isNaN(b)) return null;
+  return (b - a) / 3600000;
+}
+
+/**
+ * Compute the four windows and the per-factor explanation for one resort.
+ *
+ * @param {object} input
+ * @param {object} input.resort     {id, name, baseM, peakM}
+ * @param {Series} input.forecast   nwp-v2 series: sf, snowlmt, 2t, 10fg
+ * @param {Series|null} input.ensemble  optional sf_p10/p50/p90 + snowlmt_p10/p50/p90
+ * @param {number} [input.slr]      override for the water->snow conversion
+ * @param {string} [input.nowIso]   clock injection, for tests
+ * @param {string} [input.referenceTime] forecast run time from the payload
+ * @param {object} [input.config]   weights/targets overrides
+ */
+function rankResort(input) {
+  const cfg = mergeConfig(input.config);
+  const resort = input.resort;
+  const fc = input.forecast;
+  const slr = input.slr === undefined || input.slr === null ? cfg.slr : input.slr;
+
+  const sf = fc.params.sf || [];
+  const snowlmt = fc.params.snowlmt || [];
+  const t2 = fc.params['2t'] || [];
+
+  const w24 = sumSteps(sf, 24);
+  const w48 = sumSteps(sf, 48);
+  const wFull = sumSteps(sf, sf.length);
+  const snowlmtMean = meanSteps(snowlmt, 48);
+  const t2Mean = meanSteps(t2, 24);
+
+  const effSlr = input.slr === undefined || input.slr === null ? slrForTemp(t2Mean) : slr;
+
+  const forecast24 = {
+    label: 'next24h',
+    waterMm: round1(w24.sum),
+    cm: snowDepthCm(w24.sum, effSlr),
+    usedSteps: w24.used,
+    missingSteps: w24.missing,
+  };
+  const forecast48 = {
+    label: 'next48h',
+    waterMm: round1(w48.sum),
+    cm: snowDepthCm(w48.sum, effSlr),
+    usedSteps: w48.used,
+    missingSteps: w48.missing,
+  };
+  const forecastFull = {
+    label: 'fullRun',
+    waterMm: round1(wFull.sum),
+    cm: snowDepthCm(wFull.sum, effSlr),
+    usedSteps: wFull.used,
+    missingSteps: wFull.missing,
+    horizonHours: sf.length,
+  };
+
+  const band = ensembleBand(input.ensemble, 48, effSlr);
+
+  const line = snowLineFactor(resort.baseM, snowlmtMean, cfg.snowLineMargin);
+
+  const confidence = confidenceFrom(band, w48.missing, forecast24.missing);
+
+  const factors = [
+    factor('snow24', 'fresh snow, next 24 h', clamp01(w24.sum / (cfg.targets.snow24Cm / effSlr)), cfg.weights.snow24,
+      `${forecast24.cm} cm at slr ${effSlr}`),
+    factor('snow48', 'fresh snow, next 48 h', clamp01(w48.sum / (cfg.targets.snow48Cm / effSlr)), cfg.weights.snow48,
+      `${forecast48.cm} cm at slr ${effSlr}`),
+    factor('snowLine', 'base above snow line', line === null ? 0 : line.ratio, cfg.weights.snowLine,
+      line === null ? 'no snow-line data' : `snow line ${Math.round(snowlmtMean)} m vs base ${resort.baseM} m (gap ${line.gapM} m)`),
+    factor('confidence', 'forecast agreement', confidence.ratio, cfg.weights.confidence, confidence.note),
+  ];
+
+  let score = 0;
+  for (let i = 0; i < factors.length; i++) score += factors[i].contribution;
+
+  const staleness = input.referenceTime && input.nowIso
+    ? hoursBetween(input.referenceTime, input.nowIso)
+    : null;
+
+  return {
+    resortId: resort.id,
+    resortName: resort.name,
+    score: round1(score * 100),
+    snow24Cm: forecast24.cm,
+    snow48Cm: forecast48.cm,
+    snowFullCm: forecastFull.cm,
+    p10Cm: band.p10Cm,
+    p50Cm: band.p50Cm,
+    p90Cm: band.p90Cm,
+    snowLineM: snowlmtMean === null ? null : Math.round(snowlmtMean),
+    baseM: resort.baseM,
+    slr: effSlr,
+    confidence: confidence.label,
+    staleHours: staleness === null ? null : round1(staleness),
+    stale: staleness !== null && staleness > cfg.staleAfterHours,
+    factors: {
+      weights: cfg.weights,
+      contributions: factors,
+      windows: { next24h: forecast24, next48h: forecast48, fullRun: forecastFull },
+      ensemble: band.available ? { p10Cm: band.p10Cm, p50Cm: band.p50Cm, p90Cm: band.p90Cm } : null,
+      snowLine: line,
+      referenceTime: input.referenceTime || null,
+      slrAssumption: effSlr,
+      missing: {
+        forecastSteps24h: forecast24.missingSteps,
+        forecastSteps48h: forecast48.missingSteps,
+        ensemble: band.available ? null : 'no spread available',
+      },
+    },
+  };
+}
+
+function factor(key, label, ratio, weight, note) {
+  return {
+    key: key,
+    label: label,
+    ratio: round3(ratio),
+    weight: weight,
+    contribution: round3(clamp01(ratio) * weight),
+    note: note,
+  };
+}
+
+function confidenceFrom(band, missing48, missing24) {
+  const missing = (missing48 || 0) + (missing24 || 0);
+  if (!band.available) {
+    return { ratio: 0.4, label: 'unknown', note: 'no ensemble run — deterministic value only' };
+  }
+  const spread = band.p90Cm === null || band.p10Cm === null || band.p50Cm === null
+    ? null
+    : band.p90Cm - band.p10Cm;
+  if (spread === null || band.p50Cm === null || band.p50Cm <= 0) {
+    return { ratio: 0.4, label: 'unknown', note: 'ensemble spread unusable' };
+  }
+  // Tight spread around a real number is confidence; a wide band around anything is not.
+  const relative = spread / Math.max(1, band.p50Cm);
+  const ratio = clamp01(1 - relative) * (missing > 0 ? 0.85 : 1);
+  const label = ratio > 0.6 ? 'high' : ratio > 0.3 ? 'medium' : 'low';
+  return {
+    ratio: round3(ratio),
+    label: label,
+    note: `p10-p90 ${band.p10Cm}-${band.p90Cm} cm around ${band.p50Cm} cm` + (missing > 0 ? `, ${missing} missing steps` : ''),
+  };
+}
+
+/** Ensemble percentiles over the same window, converted to cm. */
+function ensembleBand(ensemble, steps, slr) {
+  const empty = { available: false, p10Cm: null, p50Cm: null, p90Cm: null };
+  if (!ensemble || !ensemble.params) return empty;
+  const p10 = ensemble.params.sf_p10;
+  const p50 = ensemble.params.sf_p50;
+  const p90 = ensemble.params.sf_p90;
+  if (!p10 || !p50 || !p90) return empty;
+  const a = sumSteps(p10, steps);
+  const b = sumSteps(p50, steps);
+  const c = sumSteps(p90, steps);
+  if (b.missing === b.steps) return empty;
+  return {
+    available: true,
+    p10Cm: snowDepthCm(a.sum, slr),
+    p50Cm: snowDepthCm(b.sum, slr),
+    p90Cm: snowDepthCm(c.sum, slr),
+  };
+}
+
+function mergeConfig(config) {
+  const out = {
+    slr: DEFAULTS.slr,
+    staleAfterHours: DEFAULTS.staleAfterHours,
+    snowLineMargin: DEFAULTS.snowLineMargin,
+    weights: {},
+    targets: {},
+  };
+  copyInto(out.weights, DEFAULTS.weights);
+  copyInto(out.targets, DEFAULTS.targets);
+  if (config) {
+    if (config.slr !== undefined) out.slr = config.slr;
+    if (config.staleAfterHours !== undefined) out.staleAfterHours = config.staleAfterHours;
+    if (config.snowLineMargin !== undefined) out.snowLineMargin = config.snowLineMargin;
+    if (config.weights) copyInto(out.weights, config.weights);
+    if (config.targets) copyInto(out.targets, config.targets);
+  }
+  return out;
+}
+
+function copyInto(target, source) {
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) target[keys[i]] = source[keys[i]];
+}
+
+/** Rank a list, descending, keeping every factor alongside the position. */
+function rankAll(entries) {
+  const ranked = [];
+  for (let i = 0; i < entries.length; i++) ranked.push(rankResort(entries[i]));
+  ranked.sort(function (a, b) { return b.score - a.score; });
+  for (let i = 0; i < ranked.length; i++) ranked[i].position = i + 1;
+  return ranked;
+}
+
+module.exports = {
+  DEFAULTS: DEFAULTS,
+  sumSteps: sumSteps,
+  meanSteps: meanSteps,
+  snowDepthCm: snowDepthCm,
+  slrForTemp: slrForTemp,
+  snowLineFactor: snowLineFactor,
+  ensembleBand: ensembleBand,
+  confidenceFrom: confidenceFrom,
+  rankResort: rankResort,
+  rankAll: rankAll,
+  mergeConfig: mergeConfig,
+};

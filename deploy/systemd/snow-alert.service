@@ -1,0 +1,63 @@
+# Snow Alert — systemd unit for the PocketBase binary.
+#
+# Layout assumed:
+#   /opt/snow-alert/pocketbase        the binary (from the pocketbase release zip)
+#   /opt/snow-alert/pb_data/          SQLite, must be writable
+#   /opt/snow-alert/pb_migrations/    schema migrations
+#   /opt/snow-alert/pb_hooks/         cron refresh + /api/snow/* + ranking modules
+#   /opt/snow-alert/pb_public/        index.html + app.js
+#   /etc/snow-alert.env               optional, for environment overrides
+#
+# Install:
+#   sudo useradd --system --home /opt/snow-alert --shell /usr/sbin/nologin snow-alert
+#   sudo mkdir -p /opt/snow-alert
+#   sudo cp app/pb_hooks app/pb_migrations app/pb_public -r /opt/snow-alert/   # see deploy/README.md
+#   sudo chown -R snow-alert:snow-alert /opt/snow-alert
+#   sudo cp deploy/systemd/snow-alert.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now snow-alert
+#
+# PocketBase listens on localhost only; nginx is the public entry point.
+
+[Unit]
+Description=Snow Alert (PocketBase)
+Documentation=https://ganigeorgiev.com/pocketbase/pocketbase
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=snow-alert
+Group=snow-alert
+WorkingDirectory=/opt/snow-alert
+
+ExecStart=/opt/snow-alert/pocketbase serve \
+    --http=127.0.0.1:8090 \
+    --dir=/opt/snow-alert/pb_data \
+    --migrationsDir=/opt/snow-alert/pb_migrations \
+    --hooksDir=/opt/snow-alert/pb_hooks \
+    --publicDir=/opt/snow-alert/pb_public
+
+# Optional: PB_* env vars (e.g. PB_HTTP_ADDR, PB_LOG_LEVEL) or TZ. Do not put secrets
+# here if the file is world-readable; chmod 600.
+EnvironmentFile=-/etc/snow-alert.env
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+# Hardening. ProtectSystem=strict mounts the filesystem read-only; only pb_data (for the
+# SQLite DB, auxiliary.db and logs) and pb_migrations (--automigrate writes migration
+# snapshots on schema changes from the dashboard) stay writable.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/opt/snow-alert/pb_data /opt/snow-alert/pb_migrations
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target
