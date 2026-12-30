@@ -68,6 +68,7 @@
   #status { flex: 1 1 auto; text-align: right; }
   .controls { display: flex; flex-direction: column; gap: .5rem; margin: 0 0 1.25rem; }
   .controls[hidden] { display: none; }
+  .controls-bar button[hidden] { display: none; }
   .control { display: flex; align-items: center; gap: .5rem; min-width: 0; }
   .control > select,
   .control > input[type="search"],
@@ -371,6 +372,8 @@
   <div class="controls-bar">
     <button id="toggle-filters" type="button" aria-expanded="true" aria-controls="filters-panel"
             title="show or hide the filter controls">hide filters</button>
+    <button id="refresh-run" type="button" hidden
+            title="run the collector now (superuser only)">refresh</button>
     <span class="meta" id="status"></span>
   </div>
   <div class="controls" id="filters-panel">
@@ -467,6 +470,6 @@
     <span aria-hidden="true" style="font-style:italic;font-weight:600">i</span> for details.
   </footer>
 </main>
-<script src="app.js?v=33"></script>
+<script src="app.js?v=39"></script>
 </body>
 </html>

@@ -346,7 +346,11 @@ function run(app, opts) {
       resorts_ranked: 0,
       errors: [{ code: 'too_soon', message: 'last ok run ' + Math.round(since) + ' min ago (minimum ' + MIN_INTERVAL_MINUTES + ')' }],
     });
-    return { status: 'skipped', minutesSinceLast: Math.round(since) };
+    return {
+      status: 'skipped',
+      minutesSinceLast: Math.round(since),
+      message: 'last ok run ' + Math.round(since) + ' min ago (minimum ' + MIN_INTERVAL_MINUTES + ')',
+    };
   }
 
   const errorList = [];

@@ -156,14 +156,15 @@ function windArrowEl(deg, ms, box) {
   svg.setAttribute('class', 'w-arrow b' + windBand(ms));
   svg.setAttribute('width', box);
   svg.setAttribute('height', box);
-  svg.setAttribute('viewBox', '-8 -8 16 16');
+  // 32-unit viewBox so the arrow drawn at box size has room for its half-length.
+  svg.setAttribute('viewBox', '-16 -16 32 32');
   svg.setAttribute('aria-hidden', 'true');
   const g = document.createElementNS(SVG_NS, 'g');
   g.setAttribute('transform', 'rotate(' + (Number(deg) + 180) + ')');
   const path = document.createElementNS(SVG_NS, 'path');
   path.setAttribute('d', arrowPath(windLength(ms, box * 0.4, box * 0.85)));
   path.setAttribute('fill', 'none');
-  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-width', '3.2');
   path.setAttribute('stroke-linecap', 'round');
   path.setAttribute('stroke-linejoin', 'round');
   g.appendChild(path);
@@ -398,7 +399,7 @@ function render() {
       }),
       el('span', { text: 'slr ' + fmt(row.slr), title: 'snow-to-liquid ratio used: cm snow per mm water' }),
       el('span', { class: 'wind-line' }, [
-        windArrowEl(row.wind_dir_deg, row.wind_speed_ms, 15),
+        windArrowEl(row.wind_dir_deg, row.wind_speed_ms, 30),
         el('span', {
           text: 'wind ' + fmt(row.wind_speed_ms, ' m/s') + ', gusts ' + fmt(row.wind_gust_ms, ' m/s')
             + (row.wind_dir_deg === null || row.wind_dir_deg === undefined ? '' : ' from ' + windDirLabel(row.wind_dir_deg)),
@@ -1176,8 +1177,97 @@ document.addEventListener('keydown', (event) => {
   document.querySelectorAll('details.info[open]').forEach((item) => { item.open = false; });
 });
 
+// ---- superuser refresh -------------------------------------------------------------
+// The button stays hidden unless a PocketBase superuser is already signed in to the
+// dashboard on this origin (the dashboard keeps its token in localStorage). The
+// endpoint requires superuser auth regardless, so hiding it is convenience, not security.
+// Older SDKs use `pocketbase_auth`; current PocketBase stores it per auth collection
+// as `__pb_superusers__/<something>` — check both.
+const SUPERUSER_AUTH_KEYS = ['pocketbase_auth', '__pb_superusers__/_'];
+
+function superuserAuthKeys() {
+  const keys = SUPERUSER_AUTH_KEYS.slice();
+  try {
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && key.indexOf('__pb_superusers__/') === 0 && keys.indexOf(key) === -1) keys.push(key);
+    }
+  } catch (error) { /* storage disabled: try the known keys only */ }
+  return keys;
+}
+
+function superuserToken() {
+  try {
+    const keys = superuserAuthKeys();
+    for (let i = 0; i < keys.length; i++) {
+      const raw = window.localStorage.getItem(keys[i]);
+      if (!raw) continue;
+      const auth = JSON.parse(raw);
+      if (auth && typeof auth.token === 'string' && auth.token) return auth.token;
+    }
+  } catch (error) { /* unreadable / malformed entry: treat as signed out */ }
+  return '';
+}
+
+function setRefreshVisible(visible) {
+  const button = document.getElementById('refresh-run');
+  if (button) button.hidden = !visible;
+}
+
+// Human-readable summary of POST /api/snow/refresh, shown in the status bar.
+function describeRefresh(data) {
+  if (!data || typeof data !== 'object') return 'refreshed';
+  if (data.status === 'skipped') {
+    return 'skipped: ' + (data.message || ('last ok run ' + data.minutesSinceLast + ' min ago'));
+  }
+  const parts = [];
+  if (data.referenceTime) parts.push('run ' + data.referenceTime);
+  if (data.ranked !== undefined) parts.push(data.ranked + ' resorts ranked');
+  if (data.apiCalls !== undefined) parts.push(data.apiCalls + ' API calls');
+  if (data.errors !== undefined) parts.push(data.errors + ' error(s)');
+  if (data.top) parts.push('top ' + data.top.name + ' (' + fmt(data.top.score) + ')');
+  return (data.status || 'refreshed') + (parts.length ? ': ' + parts.join(', ') : '');
+}
+
+function setupRefresh() {
+  const button = document.getElementById('refresh-run');
+  if (!button) return;
+  setRefreshVisible(!!superuserToken());
+  button.addEventListener('click', async () => {
+    const token = superuserToken();
+    if (!token) {
+      setRefreshVisible(false);
+      return;
+    }
+    button.disabled = true;
+    setStatus('refreshing…');
+    try {
+      // ?force=1 bypasses the 150 min minimum-interval guard: the click is an explicit run.
+      const res = await fetch('api/snow/refresh?force=1', {
+        method: 'POST',
+        headers: { Accept: 'application/json', Authorization: token },
+      });
+      if (res.status === 401 || res.status === 403) {
+        setRefreshVisible(false);
+        setStatus('refresh needs a superuser session');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || ('refresh -> ' + res.status));
+      const summary = describeRefresh(data);
+      if (data.status !== 'skipped') await load();
+      setStatus(summary);
+    } catch (error) {
+      setStatus('error: ' + error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 readUrlState();
 setFiltersHidden(readFiltersHidden(), false);
+setupRefresh();
 load().catch((error) => setStatus('error: ' + error.message));
 subscribe();
 document.addEventListener('visibilitychange', revalidate);
