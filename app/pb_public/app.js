@@ -1,10 +1,22 @@
 // Reads the latest successful run through the PocketBase REST API and renders it.
 // No build step, no framework: the ranking module already produced every number shown.
 
-// Relative on purpose: the page must work both at / and under a subpath such as
-// example.com/snow-alert/ (nginx strips the prefix, see deploy/nginx/snow-alert.conf).
-// All URLs therefore need a trailing slash on the page URL; nginx redirects /snow-alert -> /snow-alert/.
-const API = 'api/collections';
+// App URLs must work both at / and under a subpath such as example.com/snow-alert/
+// (nginx strips the prefix, see deploy/nginx/snow-alert.conf). Derive the base from this
+// script's own URL so it stays correct even if the page was opened without a trailing
+// slash; fall back to the document URL.
+const APP_BASE = (function () {
+  const src = document.currentScript && document.currentScript.src;
+  try {
+    return new URL('.', src || window.location.href).href;
+  } catch (error) {
+    return '';
+  }
+})();
+function appUrl(path) {
+  return APP_BASE + path;
+}
+const API = appUrl('api/collections');
 const CONFIDENCE = { high: 'high confidence', medium: 'medium confidence', low: 'low confidence', unknown: 'no spread' };
 const COUNTRIES = { CH: 'Switzerland', FR: 'France', IT: 'Italy', AT: 'Austria', DE: 'Germany', LI: 'Liechtenstein' };
 // Inline SVG flags: no external image requests, stays sharp at any size.
@@ -998,10 +1010,10 @@ function repaintOpenCharts() {
 // Realtime: a new run inserted by the cron job reloads the list, no polling.
 function subscribe() {
   if (!window.EventSource) return;
-  const source = new EventSource('api/realtime');
+  const source = new EventSource(appUrl('api/realtime'));
   source.addEventListener('PB_CONNECT', (event) => {
     const data = JSON.parse(event.data);
-    fetch('api/realtime', {
+    fetch(appUrl('api/realtime'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ clientId: data.clientId, subscriptions: ['runs'] }),
@@ -1181,32 +1193,69 @@ document.addEventListener('keydown', (event) => {
 // The button stays hidden unless a PocketBase superuser is already signed in to the
 // dashboard on this origin (the dashboard keeps its token in localStorage). The
 // endpoint requires superuser auth regardless, so hiding it is convenience, not security.
-// Older SDKs use `pocketbase_auth`; current PocketBase stores it per auth collection
-// as `__pb_superusers__/<something>` — check both.
-const SUPERUSER_AUTH_KEYS = ['pocketbase_auth', '__pb_superusers__/_'];
-
+// Older SDKs use `pocketbase_auth`; current PocketBase stores one entry per auth
+// collection AND per base path: `__pb_superusers__/snow-alert/_` under a subpath, or
+// `__pb_superusers__/_` at the root. Collect them all, most specific to this page first,
+// so a stale root entry cannot shadow the valid subpath one.
 function superuserAuthKeys() {
-  const keys = SUPERUSER_AUTH_KEYS.slice();
+  const path = window.location.pathname || '/';
+  const keys = [];
+  const rank = (key) => {
+    if (key.indexOf('__pb_superusers__/') === 0 && path.indexOf(key.slice('__pb_superusers__'.length, key.lastIndexOf('/')) + '/') === 0) return 0;
+    if (key.indexOf('__pb_superusers__/') === 0) return 1;
+    return 2;
+  };
+  const add = (key) => {
+    if (key && keys.indexOf(key) === -1) keys.push(key);
+  };
+  ['pocketbase_auth', '__pb_superusers__/_'].forEach(add);
   try {
-    for (let i = 0; i < window.localStorage.length; i++) {
-      const key = window.localStorage.key(i);
-      if (key && key.indexOf('__pb_superusers__/') === 0 && keys.indexOf(key) === -1) keys.push(key);
-    }
+    for (let i = 0; i < window.localStorage.length; i++) add(window.localStorage.key(i));
   } catch (error) { /* storage disabled: try the known keys only */ }
-  return keys;
+  return keys
+    .filter((key) => key === 'pocketbase_auth' || key.indexOf('__pb_superusers__/') === 0)
+    .sort((a, b) => rank(a) - rank(b) || b.length - a.length);
 }
 
-function superuserToken() {
+function readAuthEntries() {
+  const entries = [];
   try {
     const keys = superuserAuthKeys();
     for (let i = 0; i < keys.length; i++) {
       const raw = window.localStorage.getItem(keys[i]);
       if (!raw) continue;
       const auth = JSON.parse(raw);
-      if (auth && typeof auth.token === 'string' && auth.token) return auth.token;
+      if (auth && typeof auth.token === 'string' && auth.token) entries.push({ key: keys[i], auth: auth });
     }
   } catch (error) { /* unreadable / malformed entry: treat as signed out */ }
-  return '';
+  return entries;
+}
+
+// Persist a refreshed token back into the dashboard's localStorage entry so the next
+// click (and the dashboard) keep working.
+function saveAuthToken(entry, token) {
+  if (!entry || !token) return;
+  try {
+    entry.auth.token = token;
+    window.localStorage.setItem(entry.key, JSON.stringify(entry.auth));
+  } catch (error) { /* storage disabled: token stays in memory for this page */ }
+}
+
+// Superuser tokens expire and the dashboard refreshes them on its own schedule. Validate
+// (and renew) the stored token before showing the button, so a non-superuser or expired
+// session never sees it. Returns the fresh token, or '' if not a valid superuser session.
+async function refreshSuperuserToken(token) {
+  try {
+    const res = await fetch(appUrl('api/collections/_superusers/auth-refresh'), {
+      method: 'POST',
+      headers: { Accept: 'application/json', Authorization: token },
+    });
+    if (!res.ok) return '';
+    const data = await res.json().catch(() => ({}));
+    return typeof data.token === 'string' ? data.token : '';
+  } catch (error) {
+    return '';
+  }
 }
 
 function setRefreshVisible(visible) {
@@ -1229,12 +1278,39 @@ function describeRefresh(data) {
   return (data.status || 'refreshed') + (parts.length ? ': ' + parts.join(', ') : '');
 }
 
+function postRefresh(token) {
+  // ?force=1 bypasses the 150 min minimum-interval guard: the click is an explicit run.
+  return fetch(appUrl('api/snow/refresh?force=1'), {
+    method: 'POST',
+    headers: { Accept: 'application/json', Authorization: token },
+  });
+}
+
 function setupRefresh() {
   const button = document.getElementById('refresh-run');
   if (!button) return;
-  setRefreshVisible(!!superuserToken());
+  let token = '';
+  let entry = null;
+  const entries = readAuthEntries();
+  if (!entries.length) {
+    setRefreshVisible(false);
+    return;
+  }
+  // Validate the candidate tokens one by one until one is a live superuser session.
+  (async () => {
+    for (let i = 0; i < entries.length; i++) {
+      const fresh = await refreshSuperuserToken(entries[i].auth.token);
+      if (fresh) {
+        entry = entries[i];
+        token = fresh;
+        saveAuthToken(entry, fresh);
+        setRefreshVisible(true);
+        return;
+      }
+    }
+    setRefreshVisible(false);
+  })();
   button.addEventListener('click', async () => {
-    const token = superuserToken();
     if (!token) {
       setRefreshVisible(false);
       return;
@@ -1242,15 +1318,25 @@ function setupRefresh() {
     button.disabled = true;
     setStatus('refreshing…');
     try {
-      // ?force=1 bypasses the 150 min minimum-interval guard: the click is an explicit run.
-      const res = await fetch('api/snow/refresh?force=1', {
-        method: 'POST',
-        headers: { Accept: 'application/json', Authorization: token },
-      });
+      let res = await postRefresh(token);
       if (res.status === 401 || res.status === 403) {
-        setRefreshVisible(false);
-        setStatus('refresh needs a superuser session');
-        return;
+        // Token expired between page load and click: renew once and retry.
+        const fresh = await refreshSuperuserToken(token);
+        if (!fresh) {
+          setRefreshVisible(false);
+          token = '';
+          setStatus('refresh needs a superuser session');
+          return;
+        }
+        token = fresh;
+        saveAuthToken(entry, fresh);
+        res = await postRefresh(token);
+        if (res.status === 401 || res.status === 403) {
+          setRefreshVisible(false);
+          token = '';
+          setStatus('refresh needs a superuser session');
+          return;
+        }
       }
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.message || ('refresh -> ' + res.status));
