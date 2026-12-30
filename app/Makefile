@@ -26,7 +26,7 @@ shell:
 # Logs in as a superuser, then POST /api/snow/refresh. Override the defaults per call or via env:
 #   make refresh PB_EMAIL=me@example.com PB_PASSWORD=secret PB_URL=https://example.com/snow-alert
 #   make refresh FORCE=0      # keep the 150 min guard, like the cron does
-# Each forced fetch costs ~348 of the 10k/day free Open-Meteo calls.
+# Each forced fetch costs ~870 (weighted) of the 10k/day free Open-Meteo calls.
 PB_URL ?= http://localhost:8090
 PB_EMAIL ?= admin@example.com
 PB_PASSWORD ?= qweqweqwe1

@@ -3,7 +3,10 @@
 // gets its national high-resolution model, with icon_seamless filling hours the national
 // model does not cover (horizon end, FR snow line).
 // Docs: https://open-meteo.com/en/docs  Free tier: non-commercial, 10k calls/day,
-// 5k/h, 600/min, where one call = one location with <= 10 variables x models.
+// 5k/h, 600/min. A request is weighted: locations x max(1, variables x models / 10),
+// and for ensembles every member counts as one model (ICON-D2-EPS: 2 vars x 20 members
+// = 4 calls per location), so one run of 174 resorts costs ~174 + 696 calls and has to
+// be paced across minute windows.
 // Licence: data CC BY 4.0, attribution "Open-Meteo.com" plus the national services.
 // Keep to syntax goja handles: no fetch, async, optional chaining, flatMap, fromEntries.
 
@@ -17,6 +20,14 @@ const ENSEMBLE_HOURS = 48;
 // Locations per request. Smaller chunks bound the blast radius of one failed request and
 // keep the URL and response (~4 KB per location) small; quota is per location either way.
 const CHUNK_SIZE = 50;
+// Ensemble members are charged as models, so a 50-point ensemble chunk weighs 200 calls
+// and several of them in a row blow the 600/min free limit. 24 points x 4 = 96 calls.
+const ENSEMBLE_CHUNK_SIZE = 24;
+// Free-tier minutely quota and the share a single run is allowed to spend in one window.
+// The rest is headroom for a shared IP (home/office NAT, cloud egress) and retries.
+const MINUTE_LIMIT = 600;
+const MINUTE_BUDGET = 450;
+const MINUTE_PAUSE_MS = 60000;
 
 // Open-Meteo name -> the parameter name ranking.js reads.
 const VARIABLES = {
@@ -46,6 +57,8 @@ const MODELS = {
 // One ensemble for every country so the confidence label means the same thing everywhere.
 // ICON-D2-EPS: 2 km, 20 members, 48 h, domain covers the whole Alps.
 const ENSEMBLE = { model: 'icon_d2', metaDomain: 'dwd_icon_d2_eps_native', credit: 'DWD' };
+// Members per location the ensemble endpoint returns and bills (control + 19 perturbed).
+const ENSEMBLE_MEMBERS = 20;
 
 const PERCENTILES = [10, 50, 90];
 
@@ -92,9 +105,13 @@ function chunkPoints(points, size) {
   return chunks;
 }
 
-/** Quota weight of one request, per Open-Meteo's calculateQueryWeight (<= 14 days). */
-function callWeight(locations, variables, models) {
-  return locations * Math.max(1, (variables * models) / 10);
+/**
+ * Quota weight of one request, per Open-Meteo's calculateQueryWeight (<= 14 days).
+ * `members` > 1 for ensemble models: each member is billed as a separate model.
+ */
+function callWeight(locations, variables, models, members) {
+  const m = members || 1;
+  return locations * Math.max(1, (variables * models * m) / 10);
 }
 
 /** Open-Meteo answers one object for one location and an array for several. */
@@ -384,15 +401,27 @@ function sendWithRetry(http, config, opts) {
 }
 
 /**
- * Send every chunk. A transient failure (after retries) costs one chunk; a 400 or a quota
- * 429 stops the dataset, because every further chunk would fail the same way.
+ * Send every chunk, pacing weighted calls so one run stays inside the per-minute free
+ * quota. A transient failure (after retries) costs one chunk and keeps going; a 429 stops
+ * the loop but keeps the chunks already parsed. A 400 stops the dataset with a throw,
+ * because every further chunk would fail the same way.
  * @returns {{series: object[], errors: object[], weight: number, values: number}}
  */
 function fetchChunks(http, base, req, parse, opts) {
   const options = opts || {};
   const chunks = chunkPoints(req.points, req.chunkSize);
+  const members = req.members || 1;
+  const budget = options.minuteBudget || MINUTE_BUDGET;
+  const pause = options.sleep || null;
   const out = { series: [], errors: [], weight: 0, values: 0 };
+  let spent = 0;
   for (let c = 0; c < chunks.length; c++) {
+    const weight = callWeight(chunks[c].length, req.hourly.length, req.models.length, members);
+    if (spent > 0 && spent + weight > budget) {
+      if (options.log) options.log('pacing: ' + spent + ' weighted calls this minute, waiting ' + MINUTE_PAUSE_MS + ' ms');
+      if (pause) pause(MINUTE_PAUSE_MS);
+      spent = 0;
+    }
     const url = buildUrl(base, {
       points: chunks[c],
       hourly: req.hourly,
@@ -414,15 +443,40 @@ function fetchChunks(http, base, req, parse, opts) {
       });
       continue;
     }
+    spent += weight;
     const res = sent.res;
+    if (res.statusCode === 429) {
+      out.errors.push({
+        chunk: c,
+        points: chunks[c].length,
+        code: 'rate_limited',
+        message: 'open-meteo http 429: ' + trim(bodyReason(res), 200)
+          + (retryAfter(res) === null ? '' : ' (retry after ' + retryAfter(res) + 's)'),
+      });
+      break;
+    }
     if (res.statusCode !== 200) throw apiError(res.statusCode, bodyReason(res));
     const parsed = parse(res.json, chunks[c]);
     for (let i = 0; i < parsed.length; i++) out.series.push(parsed[i]);
-    out.weight += callWeight(chunks[c].length, req.hourly.length, req.models.length);
-    out.values += chunks[c].length * req.hourly.length * req.models.length * req.hours;
+    out.weight += weight;
+    out.values += chunks[c].length * req.hourly.length * req.models.length * members * req.hours;
     if (options.log) options.log(req.models.join('+') + ' chunk ' + c + ': ' + parsed.length + ' points');
   }
   return out;
+}
+
+/** Retry-After header in seconds, or null when the response carries none. */
+function retryAfter(res) {
+  const headers = res && res.headers ? res.headers : null;
+  if (!headers) return null;
+  const keys = Object.keys(headers);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === 'retry-after') {
+      const n = Number(headers[keys[i]]);
+      return isNaN(n) ? null : n;
+    }
+  }
+  return null;
 }
 
 /**
@@ -452,7 +506,8 @@ function fetchEnsemble(http, req, opts) {
     hourly: ENSEMBLE_VARIABLES,
     models: [req.model || ENSEMBLE.model],
     hours: req.hours || ENSEMBLE_HOURS,
-    chunkSize: req.chunkSize,
+    chunkSize: req.chunkSize || ENSEMBLE_CHUNK_SIZE,
+    members: ENSEMBLE_MEMBERS,
   }, function (json, points) { return parseEnsemble(json, points, req.slrForTemp); }, opts);
 }
 
@@ -491,6 +546,10 @@ module.exports = {
   FORECAST_HOURS: FORECAST_HOURS,
   ENSEMBLE_HOURS: ENSEMBLE_HOURS,
   CHUNK_SIZE: CHUNK_SIZE,
+  ENSEMBLE_CHUNK_SIZE: ENSEMBLE_CHUNK_SIZE,
+  ENSEMBLE_MEMBERS: ENSEMBLE_MEMBERS,
+  MINUTE_LIMIT: MINUTE_LIMIT,
+  MINUTE_BUDGET: MINUTE_BUDGET,
   VARIABLES: VARIABLES,
   ENSEMBLE_VARIABLES: ENSEMBLE_VARIABLES,
   MODELS: MODELS,

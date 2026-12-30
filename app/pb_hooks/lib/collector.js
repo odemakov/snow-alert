@@ -5,9 +5,11 @@
 // interval since the last *successful* run: Open-Meteo returns no run id, and the free tier
 // counts every location, so the guard is what keeps the quota in check.
 
-// Each run costs ~2 calls per resort (forecast + ensemble). The cron ticks hourly, but the
-// guard lets a successful run through only every ~3 h: 174 resorts x 8 runs/day is ~2.8k of
-// the 10k free daily calls. A failed run (e.g. Open-Meteo overloaded) is retried next tick.
+// Each run costs ~1 call per resort for the deterministic forecast and ~4 per resort for
+// the 20-member ensemble (~870 weighted calls for 174 resorts). The cron ticks hourly, but
+// the guard and the pacing inside openmeteo.fetchChunks keep a run inside the free 600/min
+// window and ~8 runs/day inside the 10k/day budget. A failed run (e.g. Open-Meteo
+// overloaded) is retried next tick.
 const MIN_INTERVAL_MINUTES = 150;
 const KEEP_RUNS = 48;
 // Hourly series are ~700 KB per run against ~200 KB for rankings, and nothing older than

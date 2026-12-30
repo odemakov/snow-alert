@@ -61,9 +61,16 @@ test('forecast plus fallback stays at weight 1 per location (<= 10 variables x m
   assert.equal(om.callWeight(50, 15, 1), 75);
 });
 
-test('the ensemble request asks for temperature too and still weighs 1 per location', () => {
+test('ensemble members are billed as models: 4 calls per location for ICON-D2-EPS', () => {
+  // 2 variables x 20 members / 10 = 4 calls per location, per Open-Meteo ensemble docs.
+  assert.equal(om.callWeight(50, om.ENSEMBLE_VARIABLES.length, 1, om.ENSEMBLE_MEMBERS), 200);
+  assert.equal(om.callWeight(1, om.ENSEMBLE_VARIABLES.length, 1, om.ENSEMBLE_MEMBERS), 4);
+  assert.equal(om.callWeight(50, om.ENSEMBLE_VARIABLES.length, 1), 50, 'members default to 1');
+  assert.equal(om.ENSEMBLE_CHUNK_SIZE * 4 <= om.MINUTE_LIMIT, true, 'one ensemble chunk fits the minutely limit');
+});
+
+test('the ensemble request asks for temperature too and reports the member-weighted cost', () => {
   assert.deepEqual(om.ENSEMBLE_VARIABLES, ['snowfall_water_equivalent', 'temperature_2m']);
-  assert.equal(om.callWeight(50, om.ENSEMBLE_VARIABLES.length, 1), 50);
   let url = '';
   const http = {
     send(config) {
@@ -79,7 +86,14 @@ test('the ensemble request asks for temperature too and still weighs 1 per locat
   };
   const res = om.fetchEnsemble(http, { points: [{ lat: 46, lon: 7 }], slrForTemp: ranking.slrForTemp });
   assert.ok(url.indexOf('hourly=snowfall_water_equivalent,temperature_2m') !== -1, url);
-  assert.equal(res.weight, 1);
+  assert.equal(res.weight, 4);
+});
+
+test('ensemble chunks stay small enough that one request cannot blow the minutely quota', () => {
+  const chunks = om.chunkPoints(Array.from({ length: 174 }, (_, i) => ({ lat: 46, lon: 7 })), om.ENSEMBLE_CHUNK_SIZE);
+  assert.equal(chunks.length, 8);
+  assert.equal(chunks[0].length, 24);
+  assert.equal(chunks[7].length, 6);
 });
 
 test('chunkPoints splits at the chunk size without losing points', () => {
@@ -236,11 +250,72 @@ test('fetchForecast does not request the fallback twice when it is the national 
   assert.ok(url.indexOf('models=icon_seamless&') !== -1);
 });
 
-test('fetchForecast throws a typed error on rate limiting and on a bad request', () => {
-  const limited = { send: () => ({ statusCode: 429, json: { error: true, reason: 'Daily API request limit exceeded' } }) };
-  assert.throws(() => om.fetchForecast(limited, { points: [{ lat: 46, lon: 7 }], model: 'x' }), (e) => e.code === 'rate_limited');
+test('fetchForecast records a 429 as a chunk error and keeps earlier chunks', () => {
+  let n = 0;
+  const http = {
+    send(config) {
+      n++;
+      if (n > 1) {
+        return {
+          statusCode: 429,
+          headers: { 'Retry-After': '42' },
+          json: { error: true, reason: 'Minutely API request limit exceeded' },
+        };
+      }
+      const pts = pointsFromUrl(config.url);
+      return { statusCode: 200, json: pts.map((p) => location(p, {})) };
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 60; i++) points.push({ lat: 46 + i * 0.001, lon: 7 });
+  const res = om.fetchForecast(http, { points: points, model: 'x' });
+  assert.equal(res.series.length, 50, 'chunk 0 survives the 429 on chunk 1');
+  assert.equal(res.errors.length, 1);
+  assert.equal(res.errors[0].code, 'rate_limited');
+  assert.match(res.errors[0].message, /retry after 42s/);
+});
+
+test('fetchForecast throws a typed error on a bad request', () => {
   const bad = { send: () => ({ statusCode: 400, json: { error: true, reason: 'Cannot initialize MultiDomains' } }) };
   assert.throws(() => om.fetchForecast(bad, { points: [{ lat: 46, lon: 7 }], model: 'x' }), (e) => e.code === 'bad_request' && /MultiDomains/.test(e.message));
+});
+
+test('fetchChunks paces weighted calls: sleeps a minute instead of bursting past the quota', () => {
+  const slept = [];
+  const http = {
+    send(config) {
+      const pts = pointsFromUrl(config.url);
+      return { statusCode: 200, json: pts.map((p) => location(p, {})) };
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 120; i++) points.push({ lat: 46 + i * 0.001, lon: 7 });
+  // 120 locations x 4 calls (ensemble) = 480 weighted calls; budget 450 -> one pause.
+  const res = om.fetchEnsemble(http, { points: points, slrForTemp: ranking.slrForTemp }, {
+    sleep: (ms) => slept.push(ms),
+  });
+  assert.deepEqual(slept, [60000]);
+  assert.equal(res.weight, 480);
+  assert.equal(res.series.length, 120);
+  assert.equal(res.errors.length, 0);
+});
+
+test('a full 174-resort ensemble run needs at most two minute pauses and never exceeds the budget', () => {
+  const slept = [];
+  const http = {
+    send(config) {
+      const pts = pointsFromUrl(config.url);
+      return { statusCode: 200, json: pts.map((p) => location(p, {})) };
+    },
+  };
+  const points = [];
+  for (let i = 0; i < 174; i++) points.push({ lat: 46 + i * 0.001, lon: 7 });
+  const res = om.fetchEnsemble(http, { points: points, slrForTemp: ranking.slrForTemp }, {
+    sleep: (ms) => slept.push(ms),
+  });
+  assert.equal(res.weight, 696);
+  assert.equal(res.series.length, 174);
+  assert.ok(slept.length <= 2, 'pauses: ' + slept.length);
 });
 
 test('fetchForecast records a chunk that keeps failing after retries and keeps going', () => {

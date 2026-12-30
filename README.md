@@ -59,7 +59,8 @@ curl -s -X POST http://localhost:8090/api/snow/refresh -H "Authorization: $TOKEN
 `POST /api/snow/refresh` takes `?force=0` to keep the 150 min minimum interval (the cron
 path). `GET /api/snow/latest` returns the newest successful run plus its rankings, no auth
 needed. The cron ticks hourly (`5 * * * *`) but only fetches when the last successful run is 150+
-min old: each run costs ~348 Open-Meteo calls (174 resorts x forecast + ensemble), so ~8
+min old: each run costs ~870 weighted Open-Meteo calls (174 resorts x 1 forecast + a
+20-member ensemble billed as 4 per resort), paced to stay under 600/min, so ~8
 runs/day stay inside the 10k/day free quota, and a failed run is retried the next hour.
 
 ## Deploy
