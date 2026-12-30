@@ -39,6 +39,10 @@ function forecastSeries(national) {
       snowfall_height_icon_seamless: hours(72, () => 1700),
       temperature_2m_italia_meteo_arpae_icon_2i: hours(72, (i) => (i < national ? -8 + (i % 24) * 0.5 : null)),
       temperature_2m_icon_seamless: hours(72, () => 1),
+      wind_speed_10m_italia_meteo_arpae_icon_2i: hours(72, (i) => (i < national ? 2 + (i % 5) : null)),
+      wind_speed_10m_icon_seamless: hours(72, () => 6),
+      wind_direction_10m_italia_meteo_arpae_icon_2i: hours(72, (i) => (i < national ? 270 : null)),
+      wind_direction_10m_icon_seamless: hours(72, () => 180),
       wind_gusts_10m_italia_meteo_arpae_icon_2i: hours(72, (i) => (i < national ? 5 + (i % 7) : null)),
       wind_gusts_10m_icon_seamless: hours(72, () => 12),
     },
@@ -70,7 +74,7 @@ function sum(values, n) {
 test('every stored column is exactly 72 hours long, nulls past the horizon', () => {
   const base = forecastSeries(72);
   const stored = collector.buildSeriesHours(ranking, base, null, CFG);
-  ['sf_mm', 'slr', 'snow_cm', 'rain_mm', 'snowlmt_m', 't2m_c', 'gust_ms'].forEach((key) => {
+  ['sf_mm', 'slr', 'snow_cm', 'rain_mm', 'snowlmt_m', 't2m_c', 'wind_ms', 'wdir_deg', 'gust_ms'].forEach((key) => {
     assert.equal(stored[key].length, 72, key);
   });
   Object.keys(stored.filled).forEach((key) => assert.equal(stored.filled[key].length, 72, key));
@@ -80,7 +84,7 @@ test('every stored column is exactly 72 hours long, nulls past the horizon', () 
 
   // a series shorter than 72 h is padded with nulls, never with zeros
   const short = collector.buildSeriesHours(ranking, {
-    params: { sf: [1, 2], '2t': [-5, -5], rain: [0, 0], snowlmt: [1000, 1000], '10fg': [4, 4] },
+    params: { sf: [1, 2], '2t': [-5, -5], rain: [0, 0], snowlmt: [1000, 1000], ws: [3, 3], wdir: [270, 270], '10fg': [4, 4] },
     timestamps: ['2026-12-21T14:00:00Z'],
   }, null, CFG);
   assert.equal(short.sf_mm.length, 72);

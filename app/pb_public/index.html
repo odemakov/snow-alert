@@ -20,6 +20,12 @@
     --gutter: .875rem;
     --tap: 2.75rem; /* 44px minimum touch target */
     --radius: .5rem;
+    /* wind speed bands: calm -> storm */
+    --wind1: #7f93ad;
+    --wind2: #3f9a86;
+    --wind3: #c98a1b;
+    --wind4: #d4552a;
+    --wind5: #a13a9c;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -29,6 +35,11 @@
       --line: #2a2e35;
       --accent: #7aa9f0;
       --warn: #e0a262;
+      --wind1: #93a7c1;
+      --wind2: #4fb39c;
+      --wind3: #e0a83a;
+      --wind4: #ef6a3c;
+      --wind5: #c75cbe;
     }
   }
   * { box-sizing: border-box; }
@@ -159,6 +170,14 @@
   .numbers { display: flex; flex-wrap: wrap; gap: .35rem .75rem; margin: .5rem 0 0; font-size: .9rem; }
   .numbers b { font-weight: 600; }
   .numbers details.info { margin: 0; }
+  .wind-line { display: inline-flex; align-items: center; gap: .2rem; }
+  .w-arrow { flex: none; display: inline-block; vertical-align: middle; }
+  .w-arrow path, .c-windarrow { stroke: currentColor; }
+  .b1 { color: var(--wind1); }
+  .b2 { color: var(--wind2); }
+  .b3 { color: var(--wind3); }
+  .b4 { color: var(--wind4); }
+  .b5 { color: var(--wind5); }
   details { margin: .5rem 0 0; font-size: .85rem; }
   summary { cursor: pointer; color: var(--muted); }
   .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-top: .5rem; }
@@ -193,6 +212,9 @@
   .c-mark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
   .c-temp { fill: none; stroke: var(--warn); stroke-width: 1.5; }
   .c-gust { fill: none; stroke: var(--muted); stroke-width: 1; }
+  .c-windarrow { fill: none; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+  .c-hit-strip { pointer-events: all; }
+  .c-hit-strip:hover { cursor: crosshair; }
   .c-zero { stroke: var(--line); stroke-width: 1; }
   .c-midnight { stroke: var(--line); stroke-width: 1; }
   .c-daymark { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 2 4; }
@@ -225,6 +247,7 @@
   .k-band::before { background: var(--accent); opacity: .35; }
   .k-temp::before { background: var(--warn); height: .15rem; }
   .k-gust::before { background: var(--muted); height: .15rem; }
+  .k-wind::before { display: none; }
 
   /* ---- inline "i" help ---- */
   details.info { position: relative; display: inline-flex; align-items: center; margin: 0; font-size: .85rem; }
@@ -314,11 +337,16 @@
         AROME/ARPEGE (FR), ItaliaMeteo ICON-2I (IT), DWD ICON (DE, and any hour the national
         model does not cover). Spread: DWD ICON-D2-EPS for every country. Fetched about every 3 h
         and stored in PocketBase. No live API call happens on page render.</p>
-        <p><strong>Score (0–100).</strong> Weighted sum of four factors, all shown per row under
-        "why this rank": fresh snow next day (38%), next 2 days (29%), resort base above the
-        snow line (24%), ensemble agreement (9%). No black-box terms.</p>
+        <p><strong>Score (0–100).</strong> Weighted sum of five factors, all shown per row under
+        "why this rank": fresh snow next day (32%), next 2 days (25%), resort base above the
+        snow line (20%), calm wind (15%), ensemble agreement (8%). No black-box terms.
+        Strong wind moves fresh snow off the slope and closes lifts, so windy rows lose up to
+        the whole wind weight.</p>
         <p><strong>Snow depth.</strong> Water equivalent (mm) × SLR (snow-to-liquid ratio, cm
         snow per mm water, 0.7–1.5 from temperature). The SLR used is shown per row.</p>
+        <p><strong>Wind.</strong> Peak 10 m sustained wind and gust over the next 24 h, plus
+        direction at the windiest hour. Arrows point downwind; length and colour follow
+        speed (pale blue calm → purple storm).</p>
         <p class="meta">Snow line is the model's melt level, not a resort measurement.
         Coordinates are unverified; drive times are not estimated. All dates are shown in your
         local timezone. If a source is missing or stale, the row says so — nothing is silently
@@ -375,9 +403,9 @@
           <p><strong>Sort options</strong> — all descending:</p>
           <ul>
             <li><strong>score</strong> — weighted score from 0 to 100: fresh snow next day
-            (38%), next 2 days (29%), base above snow line (24%), ensemble agreement (9%).
-            Weights are renormalised from 1.0 to 100; no access or drive factor. Open
-            “why this rank” on a row for each term.</li>
+            (32%), next 2 days (25%), base above snow line (20%), calm wind (15%), ensemble
+            agreement (8%). Weights are renormalised from 1.0 to 100; no access or drive
+            factor. Open “why this rank” on a row for each term.</li>
             <li><strong>next day</strong> — deterministic fresh snow over the next 24 hourly steps, cm.</li>
             <li><strong>next 2 days</strong> — deterministic fresh snow over the next 48 hourly steps, cm.</li>
             <li><strong>next 3 days</strong> — deterministic fresh snow over the next 72 hourly steps, cm.
@@ -432,13 +460,13 @@
     Weather data by <a href="https://open-meteo.com/">Open-Meteo.com</a> (CC BY 4.0) from
     GeoSphere Austria, MeteoSwiss, Météo-France, Agenzia ItaliaMeteo and DWD; values are
     model output, interpolated by Open-Meteo, not measurements. Snow depth = water equivalent × SLR, shown per row. Snow line is the model's
-    melt level, not a resort measurement. Coordinates are unverified. Drive times are not
+    melt level, not a resort measurement. Wind is the peak 10 m sustained speed and gust over the next 24 h; strong wind lowers the score. Coordinates are unverified. Drive times are not
     estimated: the ranking has no access factor. New snow windows are cumulative from now: next day,
     next 2 days and next 3 days (24 / 48 / 72 hourly steps); spread is the ensemble p10–p90
     over 2 days. Click any
     <span aria-hidden="true" style="font-style:italic;font-weight:600">i</span> for details.
   </footer>
 </main>
-<script src="app.js?v=31"></script>
+<script src="app.js?v=33"></script>
 </body>
 </html>

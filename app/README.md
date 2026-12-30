@@ -71,6 +71,11 @@ test/                                         node --test, no network
 pb_data/                                      SQLite, gitignored
 ```
 
+`pb_migrations/1797465600_add_wind.js` adds the wind columns (`wind_speed_ms`,
+`wind_gust_ms`) to rankings and `1797548400_add_wind_direction.js` adds `wind_dir_deg`
+(direction at the windiest hour); the hourly series carries `wind_ms`, `wdir_deg` and
+`gust_ms`.
+
 `ranking.js` and `openmeteo.js` are plain CommonJS so that goja (PocketBase) and Node
 (bash: `node --test`) can both load them unchanged. Keep them free of `fetch`, async,
 optional chaining and `flatMap`.
@@ -78,8 +83,12 @@ optional chaining and `flatMap`.
 ## What the page shows, and what it does not
 
 Each row carries the four windows, p10/p50/p90 when the ensemble run exists, the snow line
-against the resort base, the SLR used for the water-to-snow conversion, a confidence
-label, and badges for the multi-resort ski passes covering it. The country and ski pass
+against the resort base, the SLR used for the water-to-snow conversion, the peak 10 m
+sustained wind and gust over the next 24 h with a direction arrow, a confidence label,
+and badges for the multi-resort ski passes covering it (plus a strong-wind badge when
+the wind ratio drops below half). The chart adds a wind strip: an arrow every 6 h,
+pointing downwind, length and colour by sustained speed (pale blue calm to purple
+storm); the hour tooltip names the direction (e.g. NW 315°). The country and ski pass
 dropdowns are multi-select unions (none ticked = all); pass seed and season caveats live
 in the comments of `pb_hooks/lib/skipasses.js`. "why this rank" expands the weighted
 factors — the score is the sum of what is shown, nothing else. There is no drive-time factor: the old drive-time estimates were
@@ -103,7 +112,14 @@ Every request also asks for `icon_seamless` and fills, hour by hour, any value t
 model leaves null (horizon tail, FR snow line). The per-row count of filled hours is in
 `factors.source.filledFromFallback` and under "why this rank". Variables:
 `snowfall_water_equivalent` (mm, read as `sf`), `snowfall_height` (`snowlmt`),
-`temperature_2m` (`2t`), `wind_gusts_10m` (`10fg`), 72 h from the current hour.
+`temperature_2m` (`2t`), `wind_speed_10m` (`ws`, sustained wind),
+`wind_direction_10m` (`wdir`, degrees the wind blows from), `wind_gusts_10m` (`10fg`),
+72 h from the current hour, wind in m/s (`wind_speed_unit=ms`).
+
+Wind is a scoring factor: peak sustained wind and gust over the next 24 h, full credit at
+or below 4 / 8 m/s, zero at or above 12 / 20 m/s, the worse of the two wins, weight 15%
+(snow24 32%, snow48 25%, snowLine 20%, wind 15%, confidence 8%). Missing wind data is
+neutral (ratio 1) and flagged in `factors.missing.wind`, never read as calm.
 
 Spread comes from one ensemble for every country, DWD ICON-D2-EPS (`icon_d2`, 20 members,
 about 47 h). p10/p50/p90 are percentiles of each member's accumulated total, stored as
@@ -113,9 +129,10 @@ Run times come from `https://api.open-meteo.com/data/<domain>/static/meta.json`
 (`last_run_initialisation_time`), one domain per model (`metaDomain`). Per-row staleness
 uses that row's model; `runs.reference_time` is the oldest of them.
 
-Quota: one call = one location with up to 10 variables x models. A run is 174 forecast +
-174 ensemble = 348 calls, in 9 requests. 8 runs/day = ~2.8k of the 10k/day free limit;
-hourly would be ~8.4k, which is why successful runs are spaced 150+ min apart.
+Quota: one call = one location with up to 10 variables x models. 7 forecast variables x
+2 models = 14, so each forecast location weighs 1.4 calls: a run is ~244 forecast + 696
+ensemble = ~940 calls, in 12 requests. 8 runs/day = ~7.5k of the 10k/day free limit;
+hourly would blow it, which is why successful runs are spaced 150+ min apart.
 
 Transient failures (HTTP 502/503/504, network) are retried twice per request, after 3 s
 and 10 s. Open-Meteo answers 503 "The service is overloaded" when its servers as a whole

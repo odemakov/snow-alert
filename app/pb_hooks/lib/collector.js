@@ -5,8 +5,9 @@
 // interval since the last *successful* run: Open-Meteo returns no run id, and the free tier
 // counts every location, so the guard is what keeps the quota in check.
 
-// Each run costs ~1 call per resort for the deterministic forecast and ~4 per resort for
-// the 20-member ensemble (~870 weighted calls for 174 resorts). The cron ticks hourly, but
+// Each run costs ~244 weighted calls for the deterministic forecast (7 variables x 2
+// models lifts every location to 1.4 calls) and ~696 for the 20-member ensemble (~940 for
+// 174 resorts). The cron ticks hourly, but
 // the guard and the pacing inside openmeteo.fetchChunks keep a run inside the free 600/min
 // window and ~8 runs/day inside the 10k/day budget. A failed run (e.g. Open-Meteo
 // overloaded) is retried next tick.
@@ -132,6 +133,9 @@ function saveRanking(app, runId, resortRecord, row) {
   rec.set('p50_cm', row.p50Cm);
   rec.set('p90_cm', row.p90Cm);
   rec.set('snowline_m', row.snowLineM);
+  rec.set('wind_speed_ms', row.windSpeedMs);
+  rec.set('wind_gust_ms', row.windGustMs);
+  rec.set('wind_dir_deg', row.windDirDeg);
   rec.set('slr', row.slr);
   rec.set('confidence', row.confidence);
   rec.set('stale_hours', row.staleHours);
@@ -220,11 +224,15 @@ function buildSeriesHours(ranking, base, ens, cfg) {
     rain_mm: column(params.rain, SERIES_HOURS, 100),
     snowlmt_m: column(params.snowlmt, SERIES_HOURS, 1),
     t2m_c: column(params['2t'], SERIES_HOURS, 10),
+    wind_ms: column(params.ws, SERIES_HOURS, 10),
+    wdir_deg: column(params.wdir, SERIES_HOURS, 1),
     gust_ms: column(params['10fg'], SERIES_HOURS, 10),
     filled: {
       sf: flagColumn(flags.sf, SERIES_HOURS),
       snowlmt: flagColumn(flags.snowlmt, SERIES_HOURS),
       t2m: flagColumn(flags['2t'], SERIES_HOURS),
+      wind: flagColumn(flags.ws, SERIES_HOURS),
+      wind_dir: flagColumn(flags.wdir, SERIES_HOURS),
       gust: flagColumn(flags['10fg'], SERIES_HOURS),
       rain: flagColumn(flags.rain, SERIES_HOURS),
     },

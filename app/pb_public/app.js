@@ -113,6 +113,64 @@ function fmt(value, suffix) {
   return Math.round(value * 10) / 10 + (suffix || '');
 }
 
+// ---- wind arrows -------------------------------------------------------------------
+// Meteorological direction: the compass point the wind blows FROM. The arrow points
+// downwind (where it blows TO), so 180 deg rotate = 0. Colour and length follow the
+// sustained speed, in five bands shared by the row arrow and the chart strip.
+const WIND_DIRS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+
+function windDirLabel(deg) {
+  if (deg === null || deg === undefined || Number.isNaN(deg)) return '—';
+  const norm = ((Number(deg) % 360) + 360) % 360;
+  return WIND_DIRS[Math.round(norm / 45) % 8] + ' ' + Math.round(norm) + '°';
+}
+
+function windBand(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return 0;
+  if (ms < 3) return 1;
+  if (ms < 6) return 2;
+  if (ms < 10) return 3;
+  if (ms < 15) return 4;
+  return 5;
+}
+
+function windLength(ms, min, max) {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return min;
+  const t = Math.max(0, Math.min(1, Number(ms) / 20));
+  return Math.round((min + (max - min) * t) * 10) / 10;
+}
+
+/** Arrow pointing up (north) with total length L, in local coordinates. */
+function arrowPath(L) {
+  const h = L / 2;
+  const w = L * 0.32;
+  return 'M0 ' + h.toFixed(2) + ' L0 ' + (-h).toFixed(2)
+    + ' M' + (-w).toFixed(2) + ' ' + (-h + w).toFixed(2) + ' L0 ' + (-h).toFixed(2)
+    + ' L' + w.toFixed(2) + ' ' + (-h + w).toFixed(2);
+}
+
+/** Small standalone wind arrow for a row summary: rotated by direction, sized by speed. */
+function windArrowEl(deg, ms, box) {
+  if (deg === null || deg === undefined || Number.isNaN(deg)) return null;
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'w-arrow b' + windBand(ms));
+  svg.setAttribute('width', box);
+  svg.setAttribute('height', box);
+  svg.setAttribute('viewBox', '-8 -8 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const g = document.createElementNS(SVG_NS, 'g');
+  g.setAttribute('transform', 'rotate(' + (Number(deg) + 180) + ')');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', arrowPath(windLength(ms, box * 0.4, box * 0.85)));
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke-width', '1.6');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  g.appendChild(path);
+  svg.appendChild(g);
+  return svg;
+}
+
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
   Object.entries(attrs || {}).forEach(([key, value]) => {
@@ -339,12 +397,22 @@ function render() {
         title: 'mean modelled snow line over 2 days vs resort base altitude',
       }),
       el('span', { text: 'slr ' + fmt(row.slr), title: 'snow-to-liquid ratio used: cm snow per mm water' }),
+      el('span', { class: 'wind-line' }, [
+        windArrowEl(row.wind_dir_deg, row.wind_speed_ms, 15),
+        el('span', {
+          text: 'wind ' + fmt(row.wind_speed_ms, ' m/s') + ', gusts ' + fmt(row.wind_gust_ms, ' m/s')
+            + (row.wind_dir_deg === null || row.wind_dir_deg === undefined ? '' : ' from ' + windDirLabel(row.wind_dir_deg)),
+          title: 'peak 10 m sustained wind and gust over the next 24 h: strong wind drifts the snow and closes lifts, so it lowers the score. The arrow points downwind at the windiest hour; longer and redder = stronger.',
+        }),
+      ]),
       infoEl([
         el('p', { text: 'New-snow numbers come from the deterministic Open-Meteo forecast of the national model for the resort country (snowfall water equivalent × SLR).' }),
         el('ul', {}, [
           el('li', { text: 'Next 1 / 2 / 3 days — cumulative fresh snow from now, summed hour by hour at each hour\'s own SLR over the next 24 / 48 / 72 hourly steps. The 3-day value is a rolling 72 h window, not calendar days, and is outside the ensemble horizon and the score; hours past the national model horizon come from DWD ICON.' }),
           el('li', { text: 'snow line vs base — mean modelled snow line over 2 days against the resort base altitude. Base ≈ line is marginal; 200 m above gets full credit, 400 m below gets none.' }),
           el('li', { text: 'slr — snow-to-liquid ratio, cm snow per mm water, derived from the mean temperature over the next day and clamped to 0.7–1.5.' }),
+          el('li', { text: 'wind / gusts — peak 10 m sustained wind and gust over the next 24 h in m/s, plus the direction the wind blows from at the windiest hour. Calm wind scores full marks up to 4 m/s sustained and 8 m/s gusts, zero from 12 m/s and 20 m/s; the factor takes the worse of the two. Strong wind moves the powder off the slope and closes lifts.' }),
+          el('li', { text: 'wind arrow — points downwind (where the wind blows to), rotated by direction; length and colour follow the sustained speed, from pale blue (under 3 m/s) through teal, amber and orange to purple (15 m/s and up).' }),
         ]),
       ], 'what these numbers mean'),
     ]);
@@ -374,6 +442,15 @@ function render() {
         title: 'forecast run is more than 6 h old',
       }));
     }
+    const wind = factors.wind;
+    if (wind && wind.available && wind.ratio < 0.5) {
+      badges.appendChild(el('span', {
+        class: 'badge warn',
+        text: 'strong wind',
+        title: 'peak wind ' + fmt(wind.sustainedMs, ' m/s') + ', gusts ' + fmt(wind.gustMs, ' m/s')
+          + ' over the next ' + wind.steps + ' h — powder gets drifted and lifts may close',
+      }));
+    }
     (row.passes || []).forEach((slug) => {
       const p = passesBySlug[slug];
       badges.appendChild(el('span', {
@@ -396,6 +473,7 @@ function render() {
     const notes = [];
     if (missing.ensemble) notes.push('ensemble: ' + missing.ensemble);
     if (missing.forecastSteps48h) notes.push(missing.forecastSteps48h + ' missing hourly step(s) in 2 days');
+    if (missing.wind) notes.push('wind: ' + missing.wind);
     const source = factors.source;
     if (source && source.model) {
       const filled = source.filledFromFallback || {};
@@ -456,7 +534,7 @@ function render() {
 // the row above are the sums of these bars.
 
 const CHART_PAD = { l: 32, r: 36, t: 10, b: 18 };
-const CHART_PANELS = { snow: 108, line: 66, temp: 66, gap: 16 };
+const CHART_PANELS = { snow: 108, line: 66, temp: 66, windstrip: 34, gap: 16 };
 const CHART_MIN_W = 260;
 const CHART_MAX_W = 960;
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -566,6 +644,11 @@ function chartTooltip(entry, index, series, cum) {
     box.appendChild(tipRow('temp', fmt(h.t2m_c[index], ' °C'), modelAt(h, 't2m', index)));
   } else if (series === 'gust') {
     box.appendChild(tipRow('gust', fmt(h.gust_ms[index], ' m/s'), modelAt(h, 'gust', index)));
+  } else if (series === 'wind') {
+    const deg = h.wdir_deg ? h.wdir_deg[index] : null;
+    box.appendChild(tipRow('wind', fmt(h.wind_ms ? h.wind_ms[index] : null, ' m/s'), modelAt(h, 'wind', index)));
+    box.appendChild(tipRow('direction', windDirLabel(deg), modelAt(h, 'wind_dir', index)));
+    box.appendChild(tipRow('gust', fmt(h.gust_ms ? h.gust_ms[index] : null, ' m/s'), modelAt(h, 'gust', index)));
   }
   return box;
 }
@@ -587,7 +670,9 @@ function buildChart(entry, row, width) {
   const lineBottom = lineTop + CHART_PANELS.line;
   const tempTop = lineBottom + CHART_PANELS.gap;
   const tempBottom = tempTop + CHART_PANELS.temp;
-  const H = tempBottom + CHART_PAD.b;
+  const windTop = tempBottom + CHART_PANELS.gap;
+  const windBottom = windTop + CHART_PANELS.windstrip;
+  const H = windBottom + CHART_PAD.b;
 
   const left = (i) => CHART_PAD.l + i * barW;
   const mid = (i) => CHART_PAD.l + (i + 0.5) * barW;
@@ -606,14 +691,14 @@ function buildChart(entry, row, width) {
   for (let i = 0; i < CHART_HOURS; i++) {
     const date = hourDate(entry.startMs, i);
     if (date.getHours() !== 0) continue;
-    svg.appendChild(svgEl('line', { class: 'c-midnight', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: tempBottom }));
+    svg.appendChild(svgEl('line', { class: 'c-midnight', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: windBottom }));
     svg.appendChild(svgEl('text', {
       class: 'c-axis c-right', x: left(i) + 3, y: H - 6,
       text: DAY_NAMES[date.getDay()] + ' ' + date.getDate() + ' ' + MONTH_NAMES[date.getMonth()],
     }));
   }
   [24, 48].forEach((i) => {
-    svg.appendChild(svgEl('line', { class: 'c-daymark', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: tempBottom }));
+    svg.appendChild(svgEl('line', { class: 'c-daymark', x1: left(i), x2: left(i), y1: CHART_PAD.t, y2: windBottom }));
     svg.appendChild(svgEl('text', {
       class: 'c-axis c-daymark-label', x: left(i), y: CHART_PAD.t + 8,
       text: i === 24 ? '1 day' : '2 days',
@@ -624,7 +709,7 @@ function buildChart(entry, row, width) {
     const until = Math.min(CHART_HOURS, elapsed);
     svg.appendChild(svgEl('rect', {
       class: 'c-past', x: CHART_PAD.l, y: CHART_PAD.t,
-      width: Math.max(0, until * barW), height: tempBottom - CHART_PAD.t,
+      width: Math.max(0, until * barW), height: windBottom - CHART_PAD.t,
     }));
   }
 
@@ -739,8 +824,30 @@ function buildChart(entry, row, width) {
     class: 'c-axis c-right', x: W - CHART_PAD.r + 4, y: tempTop + 8, text: fmt(gustMax, ' m/s'),
   }));
 
+  // --- panel 4: wind arrows every 6 h, length and colour by sustained speed ---
+  const windCy = (windTop + windBottom) / 2;
+  svg.appendChild(svgEl('text', { class: 'c-axis', x: CHART_PAD.l - 4, y: windTop + 9, text: 'wind' }));
+  const windValues = h.wind_ms || [];
+  const wdirValues = h.wdir_deg || [];
+  for (let i = 0; i < CHART_HOURS; i += 6) {
+    const speed = windValues[i];
+    const deg = wdirValues[i];
+    if (speed === null || speed === undefined || deg === null || deg === undefined) continue;
+    const len = windLength(speed, 5, 13);
+    svg.appendChild(svgEl('path', {
+      class: 'c-windarrow b' + windBand(speed),
+      d: arrowPath(len),
+      transform: 'translate(' + mid(i).toFixed(1) + ' ' + windCy.toFixed(1) + ') rotate(' + (Number(deg) + 180) + ')',
+    }));
+  }
+  // one transparent hit area over the strip, so hovering any arrow gives that hour's wind
+  svg.appendChild(svgEl('rect', {
+    class: 'c-hit-strip', x: CHART_PAD.l, y: windTop, width: innerW, height: CHART_PANELS.windstrip,
+    fill: 'rgba(0,0,0,0)', 'data-series': 'wind',
+  }));
+
   // --- cursor + tooltip ---
-  const cursor = svgEl('line', { class: 'c-cursor', x1: 0, x2: 0, y1: CHART_PAD.t, y2: tempBottom, hidden: 'true' });
+  const cursor = svgEl('line', { class: 'c-cursor', x1: 0, x2: 0, y1: CHART_PAD.t, y2: windBottom, hidden: 'true' });
   svg.appendChild(cursor);
 
   const tip = el('div', { class: 'chart-tip' });
@@ -797,6 +904,7 @@ function buildChart(entry, row, width) {
     el('span', { class: 'key k-band', text: band ? 'ensemble p10–p90, 48 h' : 'no ensemble band' }),
     el('span', { class: 'key k-temp', text: 'temperature' }),
     el('span', { class: 'key k-gust', text: 'gusts' }),
+    el('span', { class: 'key k-wind', text: 'wind: arrow points downwind, longer and redder = stronger' }),
     el('span', { text: 'lighter bars: hours filled from ' + (h.fallback || 'the fallback model') }),
   ]);
 

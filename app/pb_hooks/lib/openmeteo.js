@@ -5,8 +5,9 @@
 // Docs: https://open-meteo.com/en/docs  Free tier: non-commercial, 10k calls/day,
 // 5k/h, 600/min. A request is weighted: locations x max(1, variables x models / 10),
 // and for ensembles every member counts as one model (ICON-D2-EPS: 2 vars x 20 members
-// = 4 calls per location), so one run of 174 resorts costs ~174 + 696 calls and has to
-// be paced across minute windows.
+// = 4 calls per location). 7 forecast variables x 2 models = 14, so a forecast location
+// weighs 1.4; one run of 174 resorts costs ~244 + 696 = ~940 calls and has to be paced
+// across minute windows.
 // Licence: data CC BY 4.0, attribution "Open-Meteo.com" plus the national services.
 // Keep to syntax goja handles: no fetch, async, optional chaining, flatMap, fromEntries.
 
@@ -35,9 +36,12 @@ const VARIABLES = {
   precipitation: 'rain', // mm total; parseForecast turns it into rain = precipitation - sf
   snowfall_height: 'snowlmt', // m above sea level
   temperature_2m: '2t', // degC
-  wind_gusts_10m: '10fg', // m/s with wind_speed_unit=ms
+  wind_speed_10m: 'ws', // m/s with wind_speed_unit=ms, sustained wind (snow transport)
+  wind_direction_10m: 'wdir', // degrees, direction the wind blows from (meteorological)
+  wind_gusts_10m: '10fg', // m/s with wind_speed_unit=ms, gusts (exposure, lift closures)
 };
-// 5 variables x 2 models = 10, the maximum that still weighs one call per location.
+// 7 variables x 2 models = 14: each forecast location weighs 1.4 calls, not 1. The tenth
+// variable is free, so each extra variable beyond five costs 20% of the forecast quota.
 const ENSEMBLE_VARIABLES = ['snowfall_water_equivalent', 'temperature_2m'];
 
 // Fills null hours of every national model: horizon tails and FR (no snowfall_height).

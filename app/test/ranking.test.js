@@ -167,7 +167,7 @@ test('rankResort keeps every factor and its weight in the output (D2 explainabil
     forecast: series({ sf: flat(0, 61), snowlmt: flat(900, 61), '2t': flat(-3, 61) }, 61),
   });
   const keys = out.factors.contributions.map((c) => c.key);
-  assert.deepEqual(keys, ['snow24', 'snow48', 'snowLine', 'confidence']);
+  assert.deepEqual(keys, ['snow24', 'snow48', 'snowLine', 'wind', 'confidence']);
   const weightSum = out.factors.contributions.reduce((acc, c) => acc + c.weight, 0);
   assert.ok(Math.abs(weightSum - 1) < 1e-9, 'weights sum to 1, got ' + weightSum);
   out.factors.contributions.forEach((c) => {
@@ -175,6 +175,76 @@ test('rankResort keeps every factor and its weight in the output (D2 explainabil
     assert.ok(c.note.length > 0);
     assert.ok(c.contribution <= c.weight + 1e-9);
   });
+});
+
+test('windFactor: calm air is full credit, a storm is zero, linear between', () => {
+  assert.equal(ranking.windFactor(flat(5, 24), flat(2, 24)).ratio, 1);
+  assert.equal(ranking.windFactor(flat(25, 24), flat(15, 24)).ratio, 0);
+  // half way on both scales: gusts 14 m/s (8-20), sustained 8 m/s (4-12)
+  const half = ranking.windFactor(flat(14, 24), flat(8, 24));
+  assert.equal(half.gustRatio, 0.5);
+  assert.equal(half.sustainedRatio, 0.5);
+  assert.equal(half.ratio, 0.5);
+});
+
+test('windFactor: the worse of sustained wind and gusts wins', () => {
+  // calm gusts, storm-force sustained wind: the sustained side caps the factor
+  const wind = ranking.windFactor(flat(5, 24), flat(12, 24));
+  assert.equal(wind.gustRatio, 1);
+  assert.equal(wind.sustainedRatio, 0);
+  assert.equal(wind.ratio, 0);
+  // one calm hour does not hide a windy afternoon: the peak over 24 h is what counts
+  const gusts = flat(5, 24);
+  gusts[10] = 20;
+  assert.equal(ranking.windFactor(gusts, flat(2, 24)).ratio, 0);
+});
+
+test('windFactor: direction comes from the windiest hour (peak gust, else peak sustained)', () => {
+  const gusts = flat(5, 24);
+  const dirs = flat(270, 24);
+  gusts[7] = 18;
+  dirs[7] = 315;
+  const gusty = ranking.windFactor(gusts, flat(2, 24), dirs);
+  assert.equal(gusty.directionDeg, 315);
+  assert.equal(gusty.gustMs, 18);
+  // no gust data: fall back to the peak sustained hour, and normalise negative degrees
+  const wind = flat(3, 24);
+  const wdirs = flat(90, 24);
+  wind[3] = 11;
+  wdirs[3] = -45;
+  assert.equal(ranking.windFactor([], wind, wdirs).directionDeg, 315);
+  assert.equal(ranking.windFactor(flat(5, 24), flat(2, 24)).directionDeg, null);
+});
+
+test('windFactor reports missing wind as neutral, not as calm', () => {
+  const none = ranking.windFactor([], []);
+  assert.equal(none.available, false);
+  assert.equal(none.ratio, 1);
+  assert.equal(none.gustMs, null);
+  const out = ranking.rankResort({
+    resort: RESORT,
+    forecast: series({ sf: flat(0, 61), snowlmt: flat(900, 61), '2t': flat(-3, 61) }, 61),
+  });
+  assert.equal(out.factors.wind.available, false);
+  assert.equal(out.factors.missing.wind, 'no wind data');
+});
+
+test('rankResort: a windy resort ranks below a calm one with the same snow', () => {
+  const forecast = (gust) => series(
+    { sf: flat(1, 48), snowlmt: flat(900, 48), '2t': flat(-5, 48), ws: flat(gust / 2, 48),
+      wdir: flat(225, 48), '10fg': flat(gust, 48) },
+    48
+  );
+  const calm = ranking.rankResort({ resort: RESORT, forecast: forecast(6) });
+  const windy = ranking.rankResort({ resort: RESORT, forecast: forecast(22) });
+  assert.equal(calm.windGustMs, 6);
+  assert.equal(windy.windGustMs, 22);
+  assert.equal(windy.windSpeedMs, 11);
+  assert.equal(windy.windDirDeg, 225);
+  assert.equal(windy.factors.wind.directionDeg, 225);
+  assert.ok(calm.score > windy.score, 'calm ' + calm.score + ' vs windy ' + windy.score);
+  // the snow terms are identical; the whole gap is the wind weight (15 points)
+  assert.equal(Math.round((calm.score - windy.score) * 10) / 10, 15);
 });
 
 test('rankResort flags a stale forecast past the documented window (D6)', () => {

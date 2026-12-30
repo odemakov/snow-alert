@@ -14,15 +14,29 @@ const DEFAULTS = {
   snowLineMargin: 200,
   // No access/drive factor: drive times were unverified estimates, so they were removed
   // from the ranking entirely. The remaining weights are renormalized to sum to 1.
+  // Wind (powder keeps on the slope, not in the air) takes 15% out of the snow weights.
   weights: {
-    snow24: 0.38,
-    snow48: 0.29,
-    snowLine: 0.24,
-    confidence: 0.09,
+    snow24: 0.32,
+    snow48: 0.25,
+    snowLine: 0.20,
+    wind: 0.15,
+    confidence: 0.08,
   },
   targets: {
     snow24Cm: 20,
     snow48Cm: 35,
+  },
+  // Wind kills powder: sustained wind drifts and packs the snow, gusts close lifts and
+  // slab the lee slopes. Full credit at or below the calm value, zero at or above the
+  // strong one, linear between, over the peaks of the next `steps` hours. 4 m/s sustained
+  // (~14 km/h) and 8 m/s gusts (~29 km/h) are a breeze; 12 m/s (~43 km/h) and 20 m/s
+  // (~72 km/h) are a storm. The factor takes whichever of the two is worse.
+  wind: {
+    steps: 24,
+    calmSustainedMs: 4,
+    strongSustainedMs: 12,
+    calmGustMs: 8,
+    strongGustMs: 20,
   },
 };
 
@@ -97,6 +111,82 @@ function meanSteps(values, steps) {
   return agg.sum / agg.used;
 }
 
+/** Highest non-null value in the first `steps` hours and its index, or null when none. */
+function peakStepsAt(values, steps) {
+  if (!values) return { value: null, index: -1 };
+  const limit = Math.min(steps, values.length);
+  let peak = null;
+  let at = -1;
+  for (let i = 0; i < limit; i++) {
+    const v = values[i];
+    if (v === null || v === undefined || isNaN(v)) continue;
+    if (peak === null || v > peak) { peak = v; at = i; }
+  }
+  return { value: peak, index: at };
+}
+
+/** Highest non-null value in the first `steps` hours, or null when nothing is usable. */
+function peakSteps(values, steps) {
+  return peakStepsAt(values, steps).value;
+}
+
+/** 1 at or below calm, 0 at or above strong, linear between; null when the peak is unknown. */
+function windRatio(peakMs, calmMs, strongMs) {
+  if (peakMs === null) return null;
+  return round3(clamp01((strongMs - peakMs) / (strongMs - calmMs)));
+}
+
+/**
+ * Wind penalty factor: the worse of peak sustained wind and peak gust over the window.
+ * Missing wind data does not penalise the row (ratio 1) but is reported as null, so the
+ * UI can say the factor was not based on anything instead of inventing calm air.
+ * @param {(number|null)[]} gusts  m/s, 10 m gusts
+ * @param {(number|null)[]} wind   m/s, 10 m sustained wind
+ * @param {(number|null)[]} [dirs] degrees the wind blows from, hourly
+ */
+function windFactor(gusts, wind, dirs, cfg) {
+  const c = cfg || DEFAULTS.wind;
+  const gustPeak = peakStepsAt(gusts, c.steps);
+  const windPeak = peakStepsAt(wind, c.steps);
+  const gustMs = gustPeak.value;
+  const sustainedMs = windPeak.value;
+  const gustRatio = windRatio(gustMs, c.calmGustMs, c.strongGustMs);
+  const sustainedRatio = windRatio(sustainedMs, c.calmSustainedMs, c.strongSustainedMs);
+  let ratio = 1;
+  if (gustRatio !== null && sustainedRatio !== null) ratio = Math.min(gustRatio, sustainedRatio);
+  else if (gustRatio !== null) ratio = gustRatio;
+  else if (sustainedRatio !== null) ratio = sustainedRatio;
+  // Direction at the windiest hour (peak gust, else peak sustained): the arrow in the
+  // row describes the moment the factor penalises, not an average that hides the storm.
+  const at = gustPeak.index !== -1 ? gustPeak.index : windPeak.index;
+  let directionDeg = null;
+  if (at !== -1 && dirs && dirs[at] !== null && dirs[at] !== undefined && !isNaN(dirs[at])) {
+    directionDeg = Math.round(((Number(dirs[at]) % 360) + 360) % 360);
+  }
+  return {
+    steps: c.steps,
+    sustainedMs: sustainedMs === null ? null : round1(sustainedMs),
+    gustMs: gustMs === null ? null : round1(gustMs),
+    directionDeg: directionDeg,
+    sustainedRatio: sustainedRatio,
+    gustRatio: gustRatio,
+    ratio: round3(ratio),
+    calmSustainedMs: c.calmSustainedMs,
+    strongSustainedMs: c.strongSustainedMs,
+    calmGustMs: c.calmGustMs,
+    strongGustMs: c.strongGustMs,
+    available: gustRatio !== null || sustainedRatio !== null,
+  };
+}
+
+function windNote(w) {
+  if (!w.available) return 'no wind data';
+  const parts = [];
+  if (w.sustainedMs !== null) parts.push('wind ' + w.sustainedMs + ' m/s');
+  if (w.gustMs !== null) parts.push('gusts ' + w.gustMs + ' m/s');
+  return 'peak ' + parts.join(', ') + ' over next ' + w.steps + ' h';
+}
+
 /** Difference between resort base altitude and the mean snow line over the window. */
 function snowLineFactor(baseM, snowLineMeanM, margin) {
   if (snowLineMeanM === null || snowLineMeanM === undefined) return null;
@@ -153,6 +243,9 @@ function rankResort(input) {
   const sf = fc.params.sf || [];
   const snowlmt = fc.params.snowlmt || [];
   const t2 = fc.params['2t'] || [];
+  const gusts = fc.params['10fg'] || [];
+  const wind = fc.params.ws || [];
+  const wdir = fc.params.wdir || [];
 
   // One ratio per hour, then sum: a cold night and a mild afternoon no longer share one
   // resort-wide ratio, and the windows equal the sum of the chart's hourly bars.
@@ -203,6 +296,8 @@ function rankResort(input) {
 
   const confidence = confidenceFrom(band, w48.missing, forecast24.missing);
 
+  const windF = windFactor(gusts, wind, wdir, cfg.wind);
+
   const factors = [
     factor('snow24', 'fresh snow, next day', clamp01(c24.sum / cfg.targets.snow24Cm), cfg.weights.snow24,
       `${forecast24.cm} cm at slr ${effSlr}`),
@@ -210,6 +305,7 @@ function rankResort(input) {
       `${forecast48.cm} cm at slr ${effSlr}`),
     factor('snowLine', 'base above snow line', line === null ? 0 : line.ratio, cfg.weights.snowLine,
       line === null ? 'no snow-line data' : `snow line ${Math.round(snowlmtMean)} m vs base ${resort.baseM} m (gap ${line.gapM} m)`),
+    factor('wind', 'calm wind', windF.ratio, cfg.weights.wind, windNote(windF)),
     factor('confidence', 'forecast agreement', confidence.ratio, cfg.weights.confidence, confidence.note),
   ];
 
@@ -231,6 +327,9 @@ function rankResort(input) {
     p50Cm: band.p50Cm,
     p90Cm: band.p90Cm,
     snowLineM: snowlmtMean === null ? null : Math.round(snowlmtMean),
+    windSpeedMs: windF.sustainedMs,
+    windGustMs: windF.gustMs,
+    windDirDeg: windF.directionDeg,
     baseM: resort.baseM,
     slr: effSlr,
     confidence: confidence.label,
@@ -242,12 +341,14 @@ function rankResort(input) {
       windows: { next24h: forecast24, next48h: forecast48, fullRun: forecastFull },
       ensemble: band.available ? { p10Cm: band.p10Cm, p50Cm: band.p50Cm, p90Cm: band.p90Cm } : null,
       snowLine: line,
+      wind: windF,
       referenceTime: input.referenceTime || null,
       slrAssumption: effSlr,
       missing: {
         forecastSteps24h: forecast24.missingSteps,
         forecastSteps48h: forecast48.missingSteps,
         ensemble: band.available ? null : 'no spread available',
+        wind: windF.available ? null : 'no wind data',
       },
     },
   };
@@ -317,15 +418,18 @@ function mergeConfig(config) {
     snowLineMargin: DEFAULTS.snowLineMargin,
     weights: {},
     targets: {},
+    wind: {},
   };
   copyInto(out.weights, DEFAULTS.weights);
   copyInto(out.targets, DEFAULTS.targets);
+  copyInto(out.wind, DEFAULTS.wind);
   if (config) {
     if (config.slr !== undefined) out.slr = config.slr;
     if (config.staleAfterHours !== undefined) out.staleAfterHours = config.staleAfterHours;
     if (config.snowLineMargin !== undefined) out.snowLineMargin = config.snowLineMargin;
     if (config.weights) copyInto(out.weights, config.weights);
     if (config.targets) copyInto(out.targets, config.targets);
+    if (config.wind) copyInto(out.wind, config.wind);
   }
   return out;
 }
@@ -351,6 +455,10 @@ module.exports = {
   snowDepthCm: snowDepthCm,
   hourlySnowCm: hourlySnowCm,
   slrForTemp: slrForTemp,
+  peakSteps: peakSteps,
+  peakStepsAt: peakStepsAt,
+  windRatio: windRatio,
+  windFactor: windFactor,
   snowLineFactor: snowLineFactor,
   ensembleBand: ensembleBand,
   confidenceFrom: confidenceFrom,

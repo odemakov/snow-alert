@@ -4,7 +4,7 @@
 // (PocketBase serialises each handler into its own isolated context).
 
 // Tick hourly at five past. The collector only fetches when the last successful run is
-// 150+ min old, so successful runs land every ~3 h (~2.8k of the 10k/day free Open-Meteo
+// 150+ min old, so successful runs land every ~3 h (~7.5k of the 10k/day free Open-Meteo
 // calls) and a failed one is retried on the next tick. Trigger it by hand from
 // Dashboard > Settings > Crons, or POST /api/snow/refresh as a superuser.
 cronAdd('refresh', '5 * * * *', () => {

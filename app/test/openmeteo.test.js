@@ -54,10 +54,12 @@ test('modelFor picks the national model and falls back to DWD ICON', () => {
   assert.equal(om.modelFor('SI').model, 'icon_seamless');
 });
 
-test('forecast plus fallback stays at weight 1 per location (<= 10 variables x models)', () => {
-  assert.equal(Object.keys(om.VARIABLES).length, 5);
-  assert.equal(Object.keys(om.VARIABLES).length * 2 <= 10, true);
-  assert.equal(om.callWeight(50, 5, 2), 50);
+test('forecast plus fallback weighs 1.4 calls per location (7 variables x 2 models = 14)', () => {
+  assert.equal(Object.keys(om.VARIABLES).length, 7);
+  assert.equal(om.VARIABLES.wind_speed_10m, 'ws');
+  assert.equal(om.VARIABLES.wind_direction_10m, 'wdir');
+  assert.equal(om.VARIABLES.wind_gusts_10m, '10fg');
+  assert.equal(om.callWeight(50, 7, 2), 70);
   assert.equal(om.callWeight(50, 15, 1), 75);
 });
 
@@ -114,6 +116,10 @@ test('parseForecast maps names to ranking params and fills national nulls from t
     snowfall_height_icon_seamless: [1200, 1300, 1400],
     temperature_2m_meteofrance_seamless: [-2, -3, -4],
     temperature_2m_icon_seamless: [0, 0, 0],
+    wind_speed_10m_meteofrance_seamless: [3, 4, null],
+    wind_speed_10m_icon_seamless: [2, 2, 2],
+    wind_direction_10m_meteofrance_seamless: [270, 300, null],
+    wind_direction_10m_icon_seamless: [180, 180, 180],
     wind_gusts_10m_meteofrance_seamless: [5, 6, 7],
     wind_gusts_10m_icon_seamless: [1, 1, 1],
   });
@@ -122,8 +128,10 @@ test('parseForecast maps names to ranking params and fills national nulls from t
   assert.deepEqual(series[0].params.sf, [1, 2, 3]);
   assert.deepEqual(series[0].params.snowlmt, [1200, 1300, 1400]);
   assert.deepEqual(series[0].params['2t'], [-2, -3, -4]);
+  assert.deepEqual(series[0].params.ws, [3, 4, 2]);
+  assert.deepEqual(series[0].params.wdir, [270, 300, 180]);
   assert.deepEqual(series[0].params['10fg'], [5, 6, 7]);
-  assert.deepEqual(series[0].filledFromFallback, { sf: 1, rain: 1, snowlmt: 3, '2t': 0, '10fg': 0 });
+  assert.deepEqual(series[0].filledFromFallback, { sf: 1, rain: 1, snowlmt: 3, '2t': 0, ws: 1, wdir: 1, '10fg': 0 });
   // rain = precipitation - snowfall water equivalent, never negative
   assert.deepEqual(series[0].params.rain, [0, 3, 1]);
   assert.deepEqual(series[0].filledFlags.sf, [0, 0, 1]);
@@ -232,7 +240,7 @@ test('fetchForecast sends one request per chunk and keeps series keyed by reques
   const res = om.fetchForecast(http, { points: points, model: 'geosphere_seamless', fallback: 'icon_seamless' });
   assert.equal(calls.length, 3);
   assert.equal(res.series.length, 120);
-  assert.equal(res.weight, 120);
+  assert.equal(res.weight, 168, '120 locations x 1.4 (7 vars x 2 models)');
   assert.ok(calls[0].indexOf('models=geosphere_seamless,icon_seamless') !== -1);
   const indexed = om.indexByCoord(res.series);
   assert.ok(indexed[points[119].lat + ',' + points[119].lon]);

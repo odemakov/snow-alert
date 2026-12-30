@@ -12,8 +12,8 @@ app/                      the application
   Dockerfile              PocketBase 0.43.3 on Alpine, no app code baked in
   docker-compose.yml      pb service (production) + test service (dev, node --test)
   Makefile                up, down, test, logs, migrate, shell, install
-  pb_migrations/1797292800_init_snow_alert.js
-                          one migration: skipasses, resorts, runs, rankings + seed data
+  pb_migrations/          init (skipasses, resorts, runs, rankings + seed data),
+                          add_series (hourly chart series), add_wind (wind columns)
   pb_hooks/main.pb.js     cron (5 * * * *) + GET /api/snow/latest + POST /api/snow/refresh
   pb_hooks/lib/           collector, Open-Meteo client, ranking, seed catalogues
   pb_public/              index.html + app.js, mobile-first, no build
@@ -59,8 +59,8 @@ curl -s -X POST http://localhost:8090/api/snow/refresh -H "Authorization: $TOKEN
 `POST /api/snow/refresh` takes `?force=0` to keep the 150 min minimum interval (the cron
 path). `GET /api/snow/latest` returns the newest successful run plus its rankings, no auth
 needed. The cron ticks hourly (`5 * * * *`) but only fetches when the last successful run is 150+
-min old: each run costs ~870 weighted Open-Meteo calls (174 resorts x 1 forecast + a
-20-member ensemble billed as 4 per resort), paced to stay under 600/min, so ~8
+min old: each run costs ~940 weighted Open-Meteo calls (174 resorts x 1.4 forecast +
+a 20-member ensemble billed as 4 per resort), paced to stay under 600/min, so ~8
 runs/day stay inside the 10k/day free quota, and a failed run is retried the next hour.
 
 ## Deploy
@@ -102,9 +102,12 @@ Operational rules:
   Data CC BY 4.0 — attribution to Open-Meteo and the national services is shown in the
   page footer. Details in `app/README.md`.
 - Scoring: four new-snow windows, temperature-adjusted SLR (about 1.0 cm/mm, always
-  displayed), snow line against resort base, confidence label, explainable weighted
-  factors. No black-box score; "why this rank" shows the sum. There is no drive-time
-  factor — the old estimates were unverified and were removed from the ranking and schema.
+  displayed), snow line against resort base, wind (peak 24 h sustained wind and gusts:
+  calm scores full marks to 4 / 8 m/s sustained / gust, zero from 12 / 20 m/s; its
+  direction is drawn as an arrow, not scored),
+  confidence label, explainable weighted factors. No black-box score; "why this rank"
+  shows the sum. There is no drive-time factor — the old estimates were unverified and
+  were removed from the ranking and schema.
 - Catalogue: 161 Alpine resorts imported from snowstash.com plus 13 hand-added Magic Pass
   stations. Coordinates and base/peak elevations are unreviewed third-party data; resort
   docs are domains rather than villages and `region` is empty. Fix a row in the dashboard
